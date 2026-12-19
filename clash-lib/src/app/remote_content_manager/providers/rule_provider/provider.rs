@@ -157,7 +157,7 @@ pub trait RuleProvider: Provider {
     fn stop(&self) {}
 }
 
-pub type ThreadSafeRuleProvider = Arc<dyn RuleProvider + Send + Sync>;
+pub type ThreadSafeRuleProvider = Arc<RuleProviderImpl>;
 
 type RuleUpdater =
     Box<dyn Fn(RuleSet) -> BoxFuture<'static, ()> + Send + Sync + 'static>;

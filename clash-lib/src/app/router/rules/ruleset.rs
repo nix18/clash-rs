@@ -1,6 +1,8 @@
 use crate::{
     app::{
-        remote_content_manager::providers::rule_provider::ThreadSafeRuleProvider,
+        remote_content_manager::providers::rule_provider::{
+            RuleProvider, ThreadSafeRuleProvider,
+        },
         router::rules::RuleMatcher,
     },
     config::def::RuleSetBehavior,

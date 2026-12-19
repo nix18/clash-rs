@@ -341,15 +341,23 @@ pub(crate) async fn create_components(
         None
     };
 
-    let dns_resolver = dns::resolver::new(
+    let resolver = dns::resolver::new(
         config.dns,
-        Some(cache_store.clone()),
+        cache_store.clone(),
         pending_country_mmdb.clone(),
         outbound_registry.clone(),
         rule_dispatch.clone(),
         Some(default_interface.clone()),
     )
-    .await;
+    .await?;
+    #[cfg(feature = "tun")]
+    let tun_handler = tun::ClashHandler::new(
+        &config.tun,
+        default_interface.clone(),
+        selection,
+        resolver.clone(),
+    );
+    let dns_resolver = resolver.shared();
 
     debug!("initializing outbound manager");
     let groups = config
@@ -492,11 +500,8 @@ pub(crate) async fn create_components(
     debug!("initializing tun runner");
     #[cfg(feature = "tun")]
     let tun_runner = tun::TunRunner::new(
-        config.tun,
-        default_interface.clone(),
-        selection,
-        dispatcher.clone(),
-        dns_resolver.clone(),
+        config.tun.into(),
+        tun_handler.with_dispatcher(dispatcher.clone()),
     );
 
     debug!("initializing dns listener");

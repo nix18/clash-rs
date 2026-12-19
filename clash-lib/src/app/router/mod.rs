@@ -1,9 +1,10 @@
 use super::{
     dns::ThreadSafeDNSResolver,
     remote_content_manager::providers::{
-        file_vehicle, http_vehicle,
+        Provider, file_vehicle, http_vehicle,
         rule_provider::{
-            RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+            RuleProvider, RuleProviderImpl, RuleProviderOptions,
+            ThreadSafeRuleProvider,
         },
     },
 };
@@ -546,6 +547,7 @@ mod tests {
             geodata::{DEFAULT_GEOSITE_DOWNLOAD_URLS, GeoData},
             http_client::HttpClient,
             mmdb::{DEFAULT_COUNTRY_MMDB_DOWNLOAD_URL, Mmdb},
+            remote_content_manager::providers::Provider,
         },
         config::internal::rule::{RuleKind, RuleType},
         session::Session,

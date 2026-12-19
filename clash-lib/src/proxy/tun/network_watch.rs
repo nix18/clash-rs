@@ -28,7 +28,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use tracing::{debug, info, warn};
 
 use crate::app::{
-    dns::ThreadSafeDNSResolver,
+    dns::resolver::Resolver,
     net::{
         InterfaceSelection, OutboundInterface, SharedOutboundInterface,
         sys::{self, LinkEvent},
@@ -65,12 +65,22 @@ pub(crate) enum Outcome {
     Rebound,
 }
 
-pub(crate) struct NetworkWatch {
+pub(crate) trait ResetDns: Clone + Send + Sync + 'static {
+    fn reset_connections(&self) -> impl Future<Output = ()> + Send;
+}
+
+impl ResetDns for Resolver {
+    async fn reset_connections(&self) {
+        self.reset_connections().await;
+    }
+}
+
+pub(crate) struct NetworkWatch<R = Resolver> {
     iface: SharedOutboundInterface,
     /// What the dispatcher uses, published with `iface`.
     dispatch_iface: SharedOutboundInterface,
     selection: InterfaceSelection,
-    resolver: ThreadSafeDNSResolver,
+    resolver: R,
     /// The latest DNS reset, which runs beside the watch.
     dns_reset: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Tests: how many more times no interface is found.
@@ -78,12 +88,12 @@ pub(crate) struct NetworkWatch {
     unresolved: std::sync::atomic::AtomicUsize,
 }
 
-impl NetworkWatch {
+impl<R: ResetDns> NetworkWatch<R> {
     pub(crate) fn new(
         iface: SharedOutboundInterface,
         dispatch_iface: SharedOutboundInterface,
         selection: InterfaceSelection,
-        resolver: ThreadSafeDNSResolver,
+        resolver: R,
     ) -> Self {
         Self {
             iface,
@@ -111,6 +121,12 @@ impl NetworkWatch {
         }
         self.selection.resolve()
     }
+}
+
+impl<R: ResetDns> Bindings for NetworkWatch<R> {
+    fn enabled(&self) -> bool {
+        !matches!(self.selection, InterfaceSelection::Disabled)
+    }
 
     /// Whether `event` concerns the interface outbound traffic uses.
     async fn affects_outbound(&self, event: LinkEvent) -> bool {
@@ -126,60 +142,6 @@ impl NetworkWatch {
                 .await
                 .as_ref()
                 .is_none_or(|iface| iface.index == event.index)
-    }
-
-    /// Waits for network changes and handles them, until the outbound
-    /// interface was replaced. With `inspect_now`, the network is inspected
-    /// first, as though the outbound interface changed.
-    pub(crate) async fn until_rebound(
-        &self,
-        events: &mut impl LinkEvents,
-        inspect_now: bool,
-    ) -> io::Result<()> {
-        let mut retry = inspect_now.then_some(Duration::ZERO);
-        loop {
-            let event = match retry {
-                Some(delay) => tokio::select! {
-                    event = events.next() => Some(event?),
-                    () = sleep(delay) => None,
-                },
-                None => Some(events.next().await?),
-            };
-            // A pending inspection is forced, whatever event comes first.
-            let mut affected = retry.is_some();
-            if let Some(event) = event {
-                affected |= self.affects_outbound(event).await;
-            }
-            if event.is_some() {
-                let limit = Instant::now() + SETTLE_LIMIT;
-                let mut quiet = Instant::now() + QUIET;
-                loop {
-                    tokio::select! {
-                        event = events.next() => {
-                            affected |= self.affects_outbound(event?).await;
-                            quiet = Instant::now() + QUIET;
-                        }
-                        () = sleep_until(quiet.min(limit)) => break,
-                    }
-                }
-            }
-            retry = match self.refresh(affected).await {
-                Outcome::Rebound => return Ok(()),
-                // None at all: the current one may be gone too.
-                Outcome::Missing => {
-                    if retry.is_none_or(|d| d.is_zero()) {
-                        warn!(
-                            "no outbound interface available, keeping the current \
-                             one until there is"
-                        );
-                    }
-                    Some(retry.map_or(MISSING_FIRST, |d| {
-                        (d * 2).clamp(MISSING_FIRST, MISSING_MAX)
-                    }))
-                }
-                Outcome::Unchanged | Outcome::Reset => None,
-            };
-        }
     }
 
     async fn refresh(&self, affected: bool) -> Outcome {
@@ -211,9 +173,13 @@ impl NetworkWatch {
         // A DNS client in the middle of reconnecting holds its lock for
         // seconds; that must not hold up the rebind.
         let resolver = self.resolver.clone();
-        *self.dns_reset.lock().unwrap() = Some(tokio::spawn(async move {
-            resolver.reset_connections().await;
-        }));
+        *self
+            .dns_reset
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(tokio::spawn(async move {
+                resolver.reset_connections().await;
+            }));
 
         if rebound {
             Outcome::Rebound
@@ -221,45 +187,108 @@ impl NetworkWatch {
             Outcome::Reset
         }
     }
+}
 
-    /// Follows network changes until the outbound interface was replaced.
-    /// When reading events fails, `source` is opened again with `open`, and
-    /// the network is inspected as though the outbound interface changed.
-    async fn follow<S: LinkEvents>(
+pub(crate) trait Bindings: Send + Sync + 'static {
+    fn enabled(&self) -> bool;
+    fn affects_outbound(
         &self,
-        source: &mut S,
-        open: impl Fn() -> io::Result<S>,
-    ) {
-        let mut inspect_now = false;
-        loop {
-            let Err(e) = self.until_rebound(source, inspect_now).await else {
-                return;
-            };
-            warn!("network change events lost: {e}; listening again");
-            let mut delay = REOPEN_FIRST;
-            *source = loop {
-                sleep(delay).await;
-                match open() {
-                    Ok(source) => break source,
-                    Err(e) => {
-                        warn!("failed to follow network changes again: {e}");
-                        delay = (delay * 2).min(REOPEN_MAX);
-                    }
-                }
-            };
-            inspect_now = true;
+        event: LinkEvent,
+    ) -> impl Future<Output = bool> + Send;
+    fn refresh(&self, affected: bool) -> impl Future<Output = Outcome> + Send;
+}
+
+/// Waits for network changes and handles them, until the outbound
+/// interface was replaced. With `inspect_now`, the network is inspected
+/// first, as though the outbound interface changed.
+async fn until_rebound(
+    watch: &impl Bindings,
+    events: &mut impl LinkEvents,
+    inspect_now: bool,
+) -> io::Result<()> {
+    let mut retry = inspect_now.then_some(Duration::ZERO);
+    loop {
+        let event = match retry {
+            Some(delay) => tokio::select! {
+                event = events.next() => Some(event?),
+                () = sleep(delay) => None,
+            },
+            None => Some(events.next().await?),
+        };
+        // A pending inspection is forced, whatever event comes first.
+        let mut affected = retry.is_some();
+        if let Some(event) = event {
+            affected |= watch.affects_outbound(event).await;
         }
+        if event.is_some() {
+            let limit = Instant::now() + SETTLE_LIMIT;
+            let mut quiet = Instant::now() + QUIET;
+            loop {
+                tokio::select! {
+                    event = events.next() => {
+                        affected |= watch.affects_outbound(event?).await;
+                        quiet = Instant::now() + QUIET;
+                    }
+                    () = sleep_until(quiet.min(limit)) => break,
+                }
+            }
+        }
+        retry = match watch.refresh(affected).await {
+            Outcome::Rebound => return Ok(()),
+            // None at all: the current one may be gone too.
+            Outcome::Missing => {
+                if retry.is_none_or(|d| d.is_zero()) {
+                    warn!(
+                        "no outbound interface available, keeping the current one \
+                         until there is"
+                    );
+                }
+                Some(retry.map_or(MISSING_FIRST, |d| {
+                    (d * 2).clamp(MISSING_FIRST, MISSING_MAX)
+                }))
+            }
+            Outcome::Unchanged | Outcome::Reset => None,
+        };
+    }
+}
+
+/// Follows network changes until the outbound interface was replaced.
+/// When reading events fails, `source` is opened again with `open`, and
+/// the network is inspected as though the outbound interface changed.
+async fn follow<S: LinkEvents>(
+    watch: &impl Bindings,
+    source: &mut S,
+    open: impl Fn() -> io::Result<S> + Send,
+) {
+    let mut inspect_now = false;
+    loop {
+        let Err(e) = until_rebound(watch, source, inspect_now).await else {
+            return;
+        };
+        warn!("network change events lost: {e}; listening again");
+        let mut delay = REOPEN_FIRST;
+        *source = loop {
+            sleep(delay).await;
+            match open() {
+                Ok(source) => break source,
+                Err(e) => {
+                    warn!("failed to follow network changes again: {e}");
+                    delay = (delay * 2).min(REOPEN_MAX);
+                }
+            }
+        };
+        inspect_now = true;
     }
 }
 
 /// Network change handling for one TUN forwarding task.
-pub(crate) struct NetworkWatcher {
-    watching: Option<(sys::EventSource, NetworkWatch)>,
+pub(crate) struct NetworkWatcher<B> {
+    watching: Option<(sys::EventSource, B)>,
 }
 
-impl NetworkWatcher {
-    pub(crate) fn start(watch: NetworkWatch) -> Self {
-        if matches!(watch.selection, InterfaceSelection::Disabled) {
+impl<B: Bindings> NetworkWatcher<B> {
+    pub(crate) fn start(watch: B) -> Self {
+        if !watch.enabled() {
             return Self { watching: None };
         }
         match sys::EventSource::open() {
@@ -279,7 +308,7 @@ impl NetworkWatcher {
     pub(crate) async fn rebound(&mut self) {
         match &mut self.watching {
             Some((source, watch)) => {
-                watch.follow(source, sys::EventSource::open).await
+                follow(watch, source, sys::EventSource::open).await
             }
             None => std::future::pending().await,
         }
@@ -293,10 +322,7 @@ mod tests {
     use tokio::sync::{RwLock, mpsc};
 
     use super::*;
-    use crate::{
-        app::{dns::MockClashResolver, net::sys::LinkEventKind},
-        config::internal::config::Interface,
-    };
+    use crate::{app::net::sys::LinkEventKind, config::internal::config::Interface};
 
     struct Channel(mpsc::UnboundedReceiver<LinkEvent>);
 
@@ -319,17 +345,21 @@ mod tests {
             .into()
     }
 
+    #[derive(Clone)]
+    struct Resets(Arc<std::sync::atomic::AtomicUsize>);
+    impl ResetDns for Resets {
+        async fn reset_connections(&self) {
+            assert!(self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0);
+        }
+    }
+
     /// A watch that selects `local` and currently uses `current`.
     fn watch(
         local: &OutboundInterface,
         current: OutboundInterface,
         resets: usize,
-    ) -> (NetworkWatch, SharedOutboundInterface) {
-        let mut resolver = MockClashResolver::new();
-        resolver
-            .expect_reset_connections()
-            .times(resets)
-            .return_const(());
+    ) -> (NetworkWatch<Resets>, SharedOutboundInterface) {
+        let resolver = Resets(Arc::new(std::sync::atomic::AtomicUsize::new(resets)));
         let selection =
             InterfaceSelection::Explicit(Interface::Name(local.name.clone()));
         let iface = Arc::new(RwLock::new(Some(current)));
@@ -337,13 +367,13 @@ mod tests {
             iface.clone(),
             Default::default(),
             selection,
-            Arc::new(resolver),
+            resolver,
         );
         (watch, iface)
     }
 
     /// Waits for the DNS reset `refresh` started in the background.
-    async fn dns_reset_done(watch: &NetworkWatch) {
+    async fn dns_reset_done(watch: &NetworkWatch<Resets>) {
         let reset = watch.dns_reset.lock().unwrap().take();
         reset.expect("a DNS reset").await.unwrap();
     }
@@ -360,6 +390,40 @@ mod tests {
             index: local.index + 100,
             ..crate::app::net::InterfaceInfo::clone(local)
         })
+    }
+
+    #[cfg(not(target_os = "freebsd"))]
+    #[tokio::test]
+    async fn disabled_hijacking_still_resets_the_runtime_resolver()
+    -> anyhow::Result<()> {
+        use crate::proxy::tun::runner::TunHost;
+        use anyhow::Context;
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let mut cfg = crate::Config::Str(
+            "dns: {enable: true, nameserver: [192.0.2.53]}\ntun: {enable: true, \
+             dns-hijack: false}"
+                .into(),
+        )
+        .try_parse()?;
+        cfg.general.interface =
+            Some(Interface::Name(local_interface().name.clone()));
+        assert!(!cfg.tun.dns_interception.is_enabled());
+        let runtime =
+            crate::create_components(cwd.path().into(), "cache.db", cfg, None)
+                .await?;
+        let watch = runtime.tun_runner.host.bindings();
+        assert!(watch.enabled());
+        assert!(Arc::ptr_eq(&watch.resolver.shared(), &runtime.dns_resolver));
+        assert_eq!(watch.refresh(true).await, Outcome::Reset);
+        let task = watch
+            .dns_reset
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .context("network change did not start a DNS reset")?;
+        tokio::time::timeout(Duration::from_secs(3), task).await??;
+        Ok(())
     }
 
     #[tokio::test]
@@ -392,7 +456,7 @@ mod tests {
             tx.send(event(local.index)).unwrap();
         }
         let started = Instant::now();
-        watch.until_rebound(&mut events, false).await.unwrap();
+        assert!(until_rebound(&watch, &mut events, false).await.is_ok());
         dns_reset_done(&watch).await;
         assert!(started.elapsed() >= QUIET);
         assert!(iface.read().await.as_ref().unwrap().same_binding(&local));
@@ -415,7 +479,7 @@ mod tests {
             }
         });
         let started = Instant::now();
-        watch.until_rebound(&mut events, false).await.unwrap();
+        assert!(until_rebound(&watch, &mut events, false).await.is_ok());
         dns_reset_done(&watch).await;
         assert!(started.elapsed() <= SETTLE_LIMIT + QUIET);
         sender.abort();
@@ -439,7 +503,7 @@ mod tests {
             Ok(Channel(rx))
         };
         let started = Instant::now();
-        watch.follow(&mut source, open).await;
+        follow(&watch, &mut source, open).await;
         dns_reset_done(&watch).await;
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(started.elapsed() >= REOPEN_FIRST * 3);
@@ -458,7 +522,7 @@ mod tests {
         tx.send(event(local.index)).unwrap();
         let started = Instant::now();
         // Found on the third retry, with no further event.
-        watch.until_rebound(&mut events, false).await.unwrap();
+        assert!(until_rebound(&watch, &mut events, false).await.is_ok());
         dns_reset_done(&watch).await;
         let waited = started.elapsed();
         assert!(waited >= QUIET + MISSING_FIRST * 7, "{waited:?}");
@@ -485,7 +549,7 @@ mod tests {
         // Reopened, nothing changed: DNS is reset and the watch keeps
         // following, until the next event finds a new binding.
         let replaced = stale(&local);
-        let follow = watch.follow(&mut source, open);
+        let follow = follow(&watch, &mut source, open);
         tokio::pin!(follow);
         tokio::select! {
             () = &mut follow => panic!("nothing was replaced"),

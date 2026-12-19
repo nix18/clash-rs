@@ -8,7 +8,7 @@ use crate::runner::Runner;
 use super::ThreadSafeDNSResolver;
 
 mod handler;
-pub use handler::exchange_with_resolver;
+pub(crate) use handler::exchange_with_resolver;
 
 pub(super) const DEFAULT_DNS_SERVER_TTL: u32 = 60;
 

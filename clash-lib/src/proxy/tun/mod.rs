@@ -1,12 +1,14 @@
 mod datagram;
 mod device;
 mod dns;
+mod handler;
 mod network_watch;
+mod options;
 pub(crate) use device::validate_device_id;
+pub(crate) use handler::ClashHandler;
 mod routes;
 pub mod runner;
-pub(crate) use runner::TunReload;
-pub use runner::TunRunner;
+pub(crate) use runner::{TunReload, TunRunner};
 mod stream;
 #[cfg(windows)]
 mod strict_route;

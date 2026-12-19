@@ -1,10 +1,12 @@
-use crate::app::dns::{ThreadSafeDNSResolver, helper::build_dns_response_message};
+use crate::app::dns::{
+    helper::build_dns_response_message, resolver::InboundResolver,
+};
 use hickory_proto::{op::Message, rr::RecordType};
 use tracing::debug;
 
-pub async fn exchange_with_resolver<'a>(
-    resolver: &'a ThreadSafeDNSResolver,
-    req: &'a Message,
+pub(crate) async fn exchange_with_resolver(
+    resolver: &impl InboundResolver,
+    req: &Message,
 ) -> Result<Message, watfaq_dns::DNSError> {
     let query = req.queries.first().ok_or_else(|| {
         watfaq_dns::DNSError::InvalidOpQuery("malformed query message".into())
@@ -36,7 +38,7 @@ pub async fn exchange_with_resolver<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::dns::MockClashResolver;
+    use crate::app::dns::{MockClashResolver, ThreadSafeDNSResolver};
     use hickory_proto::{
         op::Query,
         rr::{Name, RData, Record, RecordType, rdata::TXT},
