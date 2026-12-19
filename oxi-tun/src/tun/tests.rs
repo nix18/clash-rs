@@ -47,6 +47,7 @@ fn runner() -> Tun<Host> {
     Tun::new(
         TunOptions {
             enable: true,
+            route_all: true,
             device_id: "invalid://test".into(),
             #[cfg(windows)]
             strict_route: true,
@@ -70,11 +71,11 @@ impl Drop for Release {
 struct Probe {
     events: Events,
     created: bool,
+    external: bool,
+    fail: Option<&'static str>,
     installing: Option<oneshot::Receiver<()>>,
     exit: Option<oneshot::Receiver<()>>,
     cleanup: Option<oneshot::Receiver<()>>,
-    #[cfg(windows)]
-    fail_install: bool,
 }
 
 struct Log(mpsc::UnboundedReceiver<&'static str>);
@@ -88,7 +89,20 @@ impl Log {
     }
 
     async fn active(&mut self) -> anyhow::Result<()> {
-        self.check(&["register", "install", "forward"]).await
+        self.configured(true).await?;
+        self.check(&["forward"]).await
+    }
+
+    async fn configured(&mut self, created: bool) -> anyhow::Result<()> {
+        self.check(&["register"]).await?;
+        if created {
+            self.check(&["add"]).await?;
+            #[cfg(windows)]
+            self.check(&["dns"]).await?;
+        }
+        #[cfg(windows)]
+        self.check(&["install"]).await?;
+        Ok(())
     }
 
     async fn released(&mut self, created: bool) -> anyhow::Result<()> {
@@ -116,11 +130,11 @@ fn probe() -> (Probe, Log) {
         Probe {
             events,
             created: true,
+            external: false,
+            fail: None,
             installing: None,
             exit: None,
             cleanup: None,
-            #[cfg(windows)]
-            fail_install: false,
         },
         Log(log),
     )
@@ -128,6 +142,7 @@ fn probe() -> (Probe, Log) {
 
 impl Probe {
     fn installing(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
         let _ = self.events.send("install");
         if let Some(wait) = self.installing.take() {
             wait.blocking_recv().map_err(io::Error::other)?;
@@ -138,29 +153,81 @@ impl Probe {
 
 impl Driver for Probe {
     type Device = Release;
-    #[cfg(windows)]
-    type Policy = Release;
     type Registration = Release;
+    #[cfg(windows)]
+    type StrictRoute = Release;
 
-    fn open(&mut self, _: &TunOptions) -> Result<Opened<Release, Release>, Error> {
-        let _ = self.events.send("register");
-        let opened = Opened {
+    fn open(&mut self, _: &TunOptions) -> Result<Opened<Release>, Error> {
+        Ok(Opened {
             device: Release(self.events.clone(), "device"),
             created: self.created,
-            receiving: Some(Release(self.events.clone(), "unregister")),
-            #[cfg(windows)]
+            name: (!self.external).then(|| "probe".into()),
             index: Ok(17),
-        };
+            #[cfg(target_os = "freebsd")]
+            creation: None,
+        })
+    }
+
+    fn register(&self, index: u32) -> Release {
+        assert_eq!(index, 17);
+        let _ = self.events.send("register");
+        Release(self.events.clone(), "unregister")
+    }
+
+    fn interface(&self, name: &str) -> io::Result<NetworkInterface> {
+        assert_eq!(name, "probe");
+        if self.fail == Some("lookup") {
+            return Err(io::Error::other("lookup"));
+        }
+        Ok(NetworkInterface {
+            index: 17,
+            name: name.into(),
+            addr: Vec::new(),
+            mac_addr: None,
+            internal: false,
+        })
+    }
+
+    fn add_routes(
+        &mut self,
+        _: &TunOptions,
+        iface: &NetworkInterface,
+    ) -> io::Result<AutoRoute> {
+        assert_eq!(iface.index, 17);
+        let _ = self.events.send("add");
         #[cfg(not(windows))]
         self.installing()?;
-        Ok(opened)
+        if self.fail == Some("add") {
+            return Err(io::Error::other("add"));
+        }
+        Ok(AutoRoute)
     }
 
     #[cfg(windows)]
-    fn install(&mut self, _: &TunOptions, index: u32) -> io::Result<Release> {
+    fn set_dns(
+        &mut self,
+        mode: &SystemDns,
+        _: &TunOptions,
+        iface: &NetworkInterface,
+    ) -> io::Result<()> {
+        assert_eq!(iface.index, 17);
+        assert_eq!(matches!(mode, SystemDns::Created), self.created);
+        let _ = self.events.send("dns");
+        if self.fail == Some("dns") {
+            return Err(io::Error::other("dns"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn install_strict_route(
+        &mut self,
+        _: &TunOptions,
+        index: u32,
+    ) -> io::Result<Release> {
         assert_eq!(index, 17);
         self.installing()?;
-        if self.fail_install {
+        if self.fail == Some("strict") {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "policy denied",
@@ -315,7 +382,7 @@ async fn interrupted_tun_install_is_reaped_before_reopening() -> anyhow::Result<
     {
         let mut start = std::pin::pin!(runner.start_driver(driver));
         assert!(futures::poll!(&mut start).is_pending());
-        log.check(&["register", "install"]).await?;
+        log.configured(true).await?;
         assert!(futures::poll!(&mut start).is_pending());
     }
     assert!(log.0.is_empty());
@@ -378,7 +445,8 @@ async fn dropping_instance_signals_stop_and_only_cleans_owned_routes()
         let (mut driver, mut log) = probe();
         driver.created = created;
         runner.start_driver(driver).await?;
-        log.active().await?;
+        log.configured(created).await?;
+        log.check(&["forward"]).await?;
         drop(runner);
         log.released(created).await?;
     }
@@ -391,13 +459,13 @@ async fn install_failure_reports_original_error_after_rollback() -> anyhow::Resu
 {
     let runner = runner();
     let (mut driver, mut log) = probe();
-    driver.fail_install = true;
+    driver.fail = Some("strict");
     let (release, wait) = oneshot::channel();
     driver.cleanup = Some(wait);
     let mut start = std::pin::pin!(runner.start_driver(driver));
     assert!(futures::poll!(&mut start).is_pending());
-    log.check(&["register", "install", "device", "routes"])
-        .await?;
+    log.configured(true).await?;
+    log.check(&["device", "routes"]).await?;
     assert!(futures::poll!(&mut start).is_pending());
     assert!(release.send(()).is_ok());
     assert!(matches!(timeout(LIMIT, start).await?,
@@ -439,5 +507,111 @@ async fn autonomous_cleanup_guards_the_name_and_preserves_a_newer_marker()
     assert_eq!(Arc::strong_count(&newer), 2);
     device::wait_for_pending_removal(name, |_| true)?;
     assert_eq!(Arc::strong_count(&newer), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_device_policies_release_only_committed_resources()
+-> anyhow::Result<()> {
+    for step in [
+        "lookup",
+        "add",
+        #[cfg(windows)]
+        "dns",
+    ] {
+        let runner = runner();
+        let (mut driver, mut log) = probe();
+        driver.fail = Some(step);
+        assert!(
+            matches!(runner.start_driver(driver).await, Err(Error::Io(e)) if e.to_string() == step)
+        );
+        log.check(&["register"]).await?;
+        if step != "lookup" {
+            log.check(&["add"]).await?;
+        }
+        if step == "dns" {
+            log.check(&["dns", "device", "routes"]).await?;
+        } else {
+            log.check(&["device"]).await?;
+        }
+        #[cfg(windows)]
+        log.check(&["wait"]).await?;
+        log.done().await?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn explicit_dns_precedes_reused_registration_and_never_installs_routes()
+-> anyhow::Result<()> {
+    for fail in [true, false] {
+        let mut runner = runner();
+        runner.cfg.dns_mode = Some(crate::AdapterDns::Disabled);
+        let (mut driver, mut log) = probe();
+        driver.created = false;
+        driver.fail = fail.then_some("dns");
+        let result = runner.start_driver(driver).await;
+        log.check(&["dns"]).await?;
+        if fail {
+            assert!(matches!(result, Err(Error::Io(e)) if e.to_string() == "dns"));
+            log.check(&["device"]).await?;
+            assert_eq!(timeout(LIMIT, log.0.recv()).await?, None);
+        } else {
+            result?;
+            log.configured(false).await?;
+            log.check(&["forward"]).await?;
+            runner.stop().await;
+            log.released(false).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_descriptor_skips_platform_configuration() -> anyhow::Result<()> {
+    let mut runner = runner();
+    #[cfg(windows)]
+    {
+        runner.cfg.strict_route = false;
+        runner.cfg.dns_mode = Some(crate::AdapterDns::Disabled);
+    }
+    runner.cfg.device_id = "fd://7".into();
+    let (mut driver, mut log) = probe();
+    driver.created = false;
+    driver.external = true;
+    driver.fail = Some("lookup");
+    runner.start_driver(driver).await?;
+    log.check(&["register", "forward"]).await?;
+    runner.stop().await;
+    #[cfg(windows)]
+    log.check(&["close"]).await?;
+    log.check(&["device"]).await?;
+    log.done().await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn new_adapter_without_routes_only_configures_explicit_dns()
+-> anyhow::Result<()> {
+    for explicit in [false, true] {
+        let mut runner = runner();
+        runner.cfg.route_all = false;
+        runner.cfg.dns_mode = explicit.then_some(crate::AdapterDns::Disabled);
+        runner.cfg.strict_route = false;
+        let (mut driver, mut log) = probe();
+        if !explicit {
+            driver.fail = Some("lookup");
+        }
+        runner.start_driver(driver).await?;
+        log.check(&["register"]).await?;
+        if explicit {
+            log.check(&["dns"]).await?;
+        }
+        log.check(&["forward"]).await?;
+        runner.stop().await;
+        log.check(&["close", "device", "wait"]).await?;
+        log.done().await?;
+    }
     Ok(())
 }

@@ -8,7 +8,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use futures::{Sink, SinkExt, Stream, StreamExt};
+use futures::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_rs::{
@@ -67,10 +67,36 @@ pub(crate) async fn run(
 }
 
 async fn forward<D>(
-    mut frame: impl FnMut() -> D,
+    frame: impl FnMut() -> D,
     host: impl HandlerFactory,
     mut network: NetworkWatch<impl NetworkBindings>,
     cancellation_token: CancellationToken,
+) -> Result<(), Error>
+where
+    D: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,
+{
+    let result = std::panic::AssertUnwindSafe(generations(
+        frame,
+        host,
+        &mut network,
+        &cancellation_token,
+    ))
+    .catch_unwind()
+    .await;
+    // A concurrent restart must join us while the observers are draining.
+    cancellation_token.cancel();
+    network.shutdown().await;
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+async fn generations<D>(
+    mut frame: impl FnMut() -> D,
+    host: impl HandlerFactory,
+    network: &mut NetworkWatch<impl NetworkBindings>,
+    cancellation_token: &CancellationToken,
 ) -> Result<(), Error>
 where
     D: Stream<Item = io::Result<BytesMut>> + Sink<Bytes, Error = io::Error> + Unpin,

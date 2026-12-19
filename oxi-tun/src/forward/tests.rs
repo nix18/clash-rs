@@ -122,7 +122,19 @@ async fn only_consecutive_read_errors_stop_the_device() {
 #[derive(Clone, Default)]
 struct Rebind {
     change: Arc<Notify>,
+    dns: Session,
+    diagnostics: Session,
+    reset: bool,
     published: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl crate::NetworkObserver<usize> for Session {
+    async fn observe(&mut self, &snapshot: &usize) {
+        assert_eq!(snapshot, 0);
+        let _guard = self.dropped.clone().drop_guard();
+        self.started.cancel();
+        std::future::pending().await
+    }
 }
 
 impl crate::LinkEvents for Rebind {
@@ -133,7 +145,17 @@ impl crate::LinkEvents for Rebind {
 }
 
 impl NetworkBindings for Rebind {
+    type Snapshot = usize;
     type Source = Self;
+
+    fn observers(
+        &self,
+    ) -> (
+        impl crate::NetworkObserver<usize>,
+        impl crate::NetworkObserver<usize>,
+    ) {
+        (self.dns.clone(), self.diagnostics.clone())
+    }
 
     fn open(&mut self) -> io::Result<Self> {
         Ok(self.clone())
@@ -143,11 +165,16 @@ impl NetworkBindings for Rebind {
         true
     }
 
-    async fn refresh(&mut self, affected: bool) -> crate::BindingChange {
+    async fn refresh(&mut self, affected: bool) -> crate::BindingChange<usize> {
         assert!(affected);
-        self.published
+        if !self.reset {
+            self.reset = true;
+            return crate::BindingChange::Reset(0);
+        }
+        let previous = self
+            .published
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        crate::BindingChange::Rebound
+        crate::BindingChange::Rebound(previous + 1)
     }
 }
 
@@ -259,6 +286,15 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
     for generation in 0..3 {
         let probe = generations.recv().await.context("missing handler")?;
         assert_eq!(probe.binding, generation);
+        if generation == 0 {
+            // A reset publishes without replacing this generation.
+            rebind.change.notify_one();
+            rebind.dns.started.cancelled().await;
+            rebind.diagnostics.started.cancelled().await;
+            assert!(generations.is_empty());
+        }
+        assert!(!rebind.dns.dropped.is_cancelled());
+        assert!(!rebind.diagnostics.dropped.is_cancelled());
         let input = inputs.recv().await.context("missing device")?;
         input.send(Ok(datagram(b"start")?))?;
         probe.udp.started.cancelled().await;
@@ -291,6 +327,8 @@ async fn exercise_generations(exit: Exit) -> anyhow::Result<()> {
         input.closed().await;
     }
     let result = task.await?;
+    assert!(rebind.dns.dropped.is_cancelled());
+    assert!(rebind.diagnostics.dropped.is_cancelled());
     assert_eq!(Arc::strong_count(&rebind.change), 1);
     match exit {
         Exit::Stop => result?,

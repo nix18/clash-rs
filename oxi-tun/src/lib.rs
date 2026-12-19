@@ -13,7 +13,9 @@ mod tun;
 pub use device::ExternalDevice;
 pub use device::validate_device_id;
 pub use forward::{HandlerFactory, TcpAction, TunHandler};
-pub use network_watch::{BindingChange, LinkEvents, NetworkBindings};
+pub use network_watch::{
+    BindingChange, LinkEvents, NetworkBindings, NetworkObserver,
+};
 #[cfg(windows)]
 pub use options::AdapterDns;
 #[cfg(any(windows, target_os = "linux"))]

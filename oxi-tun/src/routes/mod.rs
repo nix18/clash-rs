@@ -52,7 +52,7 @@ use tracing::warn;
 use crate::TunOptions;
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 
-fn tun_interface(tun_name: &str) -> std::io::Result<NetworkInterface> {
+pub(crate) fn tun_interface(tun_name: &str) -> std::io::Result<NetworkInterface> {
     NetworkInterface::show()
         .map_err(std::io::Error::other)?
         .into_iter()
@@ -65,27 +65,33 @@ fn tun_interface(tun_name: &str) -> std::io::Result<NetworkInterface> {
         })
 }
 
-/// Windows: an adapter that already existed keeps its own DNS settings, so a
-/// profile that manages them has to configure it without touching routes.
 #[cfg(windows)]
-pub(super) fn configure_existing_dns(
-    cfg: &TunOptions,
-    name: &str,
-) -> std::io::Result<()> {
-    if cfg.dns_mode.is_some() {
-        let iface = tun_interface(name)?;
-        if windows::existing_dns_is_reachable(cfg, |ip| {
-            windows::routes_to_interface(ip, iface.index)
-        }) {
-            windows::configure_dns(cfg, &iface)?;
-        } else {
+pub(crate) enum SystemDns {
+    Created,
+    Reused,
+}
+
+#[cfg(windows)]
+impl SystemDns {
+    pub(crate) fn install(
+        &self,
+        cfg: &TunOptions,
+        iface: &NetworkInterface,
+    ) -> std::io::Result<()> {
+        if matches!(self, Self::Reused)
+            && !windows::existing_dns_is_reachable(cfg, |ip| {
+                windows::routes_to_interface(ip, iface.index)
+            })
+        {
             warn!(
-                "keeping DNS on existing TUN {name}: configured DNS servers are \
-                 not routed through the adapter"
+                "keeping DNS on existing TUN {}: configured DNS servers are not \
+                 routed through the adapter",
+                iface.name
             );
+            return Ok(());
         }
+        windows::configure_dns(cfg, iface)
     }
-    Ok(())
 }
 
 /// Routes that send all traffic to the TUN while leaving the system's
@@ -207,27 +213,35 @@ fn distinct(mut routes: Vec<ipnet::IpNet>) -> Vec<ipnet::IpNet> {
     routes
 }
 
-#[allow(dead_code)]
-pub fn maybe_add_routes(cfg: &TunOptions, tun_name: &str) -> std::io::Result<()> {
-    #[cfg(windows)]
-    let configure_dns = cfg.dns_mode.is_some();
-    #[cfg(not(windows))]
-    let configure_dns = false;
-    if cfg.route_all || !cfg.routes.is_empty() || configure_dns {
-        let tun_iface = tun_interface(tun_name)?;
+/// Armed only after the platform has committed all entries. The platform
+/// installer rolls back a partial failure itself.
+pub(crate) struct AutoRoute;
 
+impl AutoRoute {
+    pub(crate) fn enabled(cfg: &TunOptions) -> bool {
+        cfg.route_all || !cfg.routes.is_empty()
+    }
+
+    pub(crate) fn install(
+        cfg: &TunOptions,
+        iface: &NetworkInterface,
+    ) -> std::io::Result<Self> {
         if cfg.route_all {
             warn!(
                 "route_all is enabled, all traffic will be routed through the tun \
                  interface"
             );
         }
-        add_routes(cfg, &tun_iface)?;
-
-        #[cfg(windows)]
-        windows::configure_dns(cfg, &tun_iface)?;
+        add_routes(cfg, iface)?;
+        Ok(Self)
     }
+}
 
+#[cfg(target_os = "linux")]
+pub fn maybe_add_routes(cfg: &TunOptions, tun_name: &str) -> std::io::Result<()> {
+    if AutoRoute::enabled(cfg) {
+        AutoRoute::install(cfg, &tun_interface(tun_name)?)?;
+    }
     Ok(())
 }
 

@@ -352,10 +352,6 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn native_dns_is_best_effort() -> anyhow::Result<()> {
-    assert!(
-        super::maybe_add_routes(&TunOptions::default(), "missing-test-interface")
-            .is_ok()
-    );
     let iface = NetworkInterface {
         index: u32::MAX,
         name: "missing-test-interface".into(),

@@ -17,12 +17,17 @@ impl LinkEvents for Channel {
 #[derive(Default)]
 struct Script {
     sources: VecDeque<io::Result<Channel>>,
-    outcomes: VecDeque<BindingChange>,
+    outcomes: VecDeque<BindingChange<()>>,
     inspections: Vec<bool>,
 }
 
 impl NetworkBindings for Script {
+    type Snapshot = ();
     type Source = Channel;
+
+    fn observers(&self) -> (impl NetworkObserver<()>, impl NetworkObserver<()>) {
+        ((), ())
+    }
 
     fn open(&mut self) -> io::Result<Channel> {
         self.sources.pop_front().ok_or(io::ErrorKind::Unsupported)?
@@ -32,9 +37,11 @@ impl NetworkBindings for Script {
         index == 1
     }
 
-    async fn refresh(&mut self, affected: bool) -> BindingChange {
+    async fn refresh(&mut self, affected: bool) -> BindingChange<()> {
         self.inspections.push(affected);
-        self.outcomes.pop_front().unwrap_or(BindingChange::Rebound)
+        self.outcomes
+            .pop_front()
+            .unwrap_or(BindingChange::Rebound(()))
     }
 }
 
@@ -96,7 +103,7 @@ async fn lost_events_force_inspection_and_reset_then_keep_listening()
             Ok(Channel(rx)),
         ]
         .into(),
-        outcomes: [BindingChange::Reset].into(),
+        outcomes: [BindingChange::Reset(())].into(),
         ..Default::default()
     });
     let started = Instant::now();
@@ -155,4 +162,56 @@ async fn missing_interface_retries_without_events_and_caps_backoff()
         [false, true, true, true, true, true, true, true]
     );
     Ok(())
+}
+
+struct Gated(mpsc::Sender<(u32, tokio::sync::oneshot::Sender<()>)>);
+
+impl NetworkObserver<u32> for Gated {
+    async fn observe(&mut self, &snapshot: &u32) {
+        let (release, wait) = tokio::sync::oneshot::channel();
+        if self.0.send((snapshot, release)).await.is_ok() {
+            let _ = wait.await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn subscriptions_coalesce_independently_and_deliver_the_last_snapshot()
+-> anyhow::Result<()> {
+    use anyhow::Context;
+    timeout(Duration::from_secs(3), async {
+        let (dns, mut resets) = mpsc::channel(1);
+        let (diagnostics, mut logs) = mpsc::channel(1);
+        let mut subscriptions = Subscriptions::new(Gated(dns), Gated(diagnostics));
+        subscriptions.publish(1);
+        let (first, allow_dns) = resets.recv().await.context("no DNS reset")?;
+        assert_eq!(first, 1);
+        for i in 1..32 {
+            let (logged, release) = logs.recv().await.context("no diagnostic")?;
+            assert_eq!(logged, i);
+            subscriptions.publish(i + 1);
+            assert!(release.send(()).is_ok());
+        }
+        let (logged, allow_log) = logs.recv().await.context("no diagnostic")?;
+        assert_eq!(logged, 32);
+        assert!(resets.is_empty());
+        assert!(allow_dns.send(()).is_ok());
+        let (last, done) = resets.recv().await.context("no final reset")?;
+        assert_eq!(last, 32);
+        assert!(done.send(()).is_ok());
+        subscriptions.publish(33);
+        let (next, pending) = resets.recv().await.context("no next reset")?;
+        assert_eq!(next, 33);
+        assert!(logs.is_empty());
+        assert!(allow_log.send(()).is_ok());
+        let (last, logging) = logs.recv().await.context("no final diagnostic")?;
+        assert_eq!(last, 33);
+        subscriptions.tasks.shutdown().await;
+        assert!(pending.is_closed());
+        assert!(logging.is_closed());
+        assert!(resets.recv().await.is_none());
+        assert!(logs.recv().await.is_none());
+        anyhow::Ok(())
+    })
+    .await?
 }

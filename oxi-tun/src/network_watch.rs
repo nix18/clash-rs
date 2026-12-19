@@ -1,9 +1,13 @@
 //! One event source follows the open device across stack generations.
 //! Lost events force an inspection even if no more events arrive.
 
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::{
+    sync::watch,
+    task::JoinSet,
+    time::{Instant, sleep, sleep_until},
+};
 use tracing::warn;
 
 /// How long the network must stay quiet before it is inspected.
@@ -24,20 +28,38 @@ pub trait LinkEvents: Send + 'static {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum BindingChange {
+pub enum BindingChange<S> {
     /// Keep the current binding and retry even without another event.
     Missing,
     Unchanged,
     /// The host requested a DNS reset without replacing the binding.
-    Reset,
+    Reset(S),
     /// The new binding is visible to the next handler.
-    Rebound,
+    Rebound(S),
+}
+
+/// Receives the latest snapshot after each completed operation.
+pub trait NetworkObserver<S>: Send + 'static {
+    fn observe(&mut self, snapshot: &S) -> impl Future<Output = ()> + Send;
+}
+
+impl NetworkObserver<()> for () {
+    async fn observe(&mut self, _: &()) {}
 }
 
 /// The host selects and publishes the outbound binding before returning
 /// `Rebound`. Slow side effects must run separately from the refresh.
 pub trait NetworkBindings: Send + Sync + 'static {
     type Source: LinkEvents;
+    type Snapshot: Send + Sync + 'static;
+
+    /// DNS and diagnostics run independently for the lifetime of the device.
+    fn observers(
+        &self,
+    ) -> (
+        impl NetworkObserver<Self::Snapshot>,
+        impl NetworkObserver<Self::Snapshot>,
+    );
 
     /// Return Unsupported when monitoring is disabled or unavailable.
     fn open(&mut self) -> io::Result<Self::Source>;
@@ -45,12 +67,17 @@ pub trait NetworkBindings: Send + Sync + 'static {
     fn refresh(
         &mut self,
         affected: bool,
-    ) -> impl Future<Output = BindingChange> + Send;
+    ) -> impl Future<Output = BindingChange<Self::Snapshot>> + Send;
 }
 
 /// Hosts with a fixed binding do not need a platform event source.
 impl NetworkBindings for () {
+    type Snapshot = ();
     type Source = std::convert::Infallible;
+
+    fn observers(&self) -> (impl NetworkObserver<()>, impl NetworkObserver<()>) {
+        ((), ())
+    }
 
     fn open(&mut self) -> io::Result<Self::Source> {
         Err(io::ErrorKind::Unsupported.into())
@@ -60,7 +87,7 @@ impl NetworkBindings for () {
         false
     }
 
-    async fn refresh(&mut self, _: bool) -> BindingChange {
+    async fn refresh(&mut self, _: bool) -> BindingChange<()> {
         BindingChange::Unchanged
     }
 }
@@ -71,9 +98,53 @@ impl LinkEvents for std::convert::Infallible {
     }
 }
 
+struct Subscriptions<S> {
+    dns: watch::Sender<Option<Arc<S>>>,
+    diagnostics: watch::Sender<Option<Arc<S>>>,
+    tasks: JoinSet<()>,
+}
+
+impl<S: Send + Sync + 'static> Subscriptions<S> {
+    fn new(
+        dns: impl NetworkObserver<S>,
+        diagnostics: impl NetworkObserver<S>,
+    ) -> Self {
+        let mut tasks = JoinSet::new();
+        let (dns_tx, dns_rx) = watch::channel(None);
+        let (diagnostics_tx, diagnostics_rx) = watch::channel(None);
+        tasks.spawn(observe(dns, dns_rx));
+        tasks.spawn(observe(diagnostics, diagnostics_rx));
+        Self {
+            dns: dns_tx,
+            diagnostics: diagnostics_tx,
+            tasks,
+        }
+    }
+
+    fn publish(&self, snapshot: S) {
+        let snapshot = Arc::new(snapshot);
+        self.dns.send_replace(Some(snapshot.clone()));
+        self.diagnostics.send_replace(Some(snapshot));
+    }
+}
+
+async fn observe<S>(
+    mut observer: impl NetworkObserver<S>,
+    mut changes: watch::Receiver<Option<Arc<S>>>,
+) {
+    while changes.changed().await.is_ok() {
+        // Release the watch read lock before entering host code.
+        let snapshot = changes.borrow_and_update().clone();
+        if let Some(snapshot) = snapshot {
+            observer.observe(&snapshot).await;
+        }
+    }
+}
+
 pub(crate) struct NetworkWatch<B: NetworkBindings> {
     bindings: B,
     source: Option<B::Source>,
+    subscriptions: Option<Subscriptions<B::Snapshot>>,
 }
 
 impl<B: NetworkBindings> NetworkWatch<B> {
@@ -87,7 +158,17 @@ impl<B: NetworkBindings> NetworkWatch<B> {
                 None
             }
         };
-        Self { bindings, source }
+        Self {
+            bindings,
+            source,
+            subscriptions: None,
+        }
+    }
+
+    pub(crate) async fn shutdown(&mut self) {
+        if let Some(mut subscriptions) = self.subscriptions.take() {
+            subscriptions.tasks.shutdown().await;
+        }
     }
 
     pub(crate) async fn rebound(&mut self) {
@@ -96,8 +177,17 @@ impl<B: NetworkBindings> NetworkWatch<B> {
             let Some(source) = &mut self.source else {
                 return std::future::pending().await;
             };
-            let Err(e) =
-                until_rebound(&mut self.bindings, source, inspect_now).await
+            let subscriptions = self.subscriptions.get_or_insert_with(|| {
+                let (dns, diagnostics) = self.bindings.observers();
+                Subscriptions::new(dns, diagnostics)
+            });
+            let Err(e) = until_rebound(
+                &mut self.bindings,
+                source,
+                subscriptions,
+                inspect_now,
+            )
+            .await
             else {
                 return;
             };
@@ -128,6 +218,7 @@ impl<B: NetworkBindings> NetworkWatch<B> {
 async fn until_rebound<B: NetworkBindings>(
     watch: &mut B,
     events: &mut B::Source,
+    subscriptions: &Subscriptions<B::Snapshot>,
     inspect_now: bool,
 ) -> io::Result<()> {
     let mut retry = inspect_now.then_some(Duration::ZERO);
@@ -157,7 +248,14 @@ async fn until_rebound<B: NetworkBindings>(
             }
         }
         retry = match watch.refresh(affected).await {
-            BindingChange::Rebound => return Ok(()),
+            BindingChange::Rebound(snapshot) => {
+                subscriptions.publish(snapshot);
+                return Ok(());
+            }
+            BindingChange::Reset(snapshot) => {
+                subscriptions.publish(snapshot);
+                None
+            }
             BindingChange::Missing => {
                 if retry.is_none_or(|d| d.is_zero()) {
                     warn!(
@@ -169,7 +267,7 @@ async fn until_rebound<B: NetworkBindings>(
                     (d * 2).clamp(MISSING_FIRST, MISSING_MAX)
                 }))
             }
-            BindingChange::Unchanged | BindingChange::Reset => None,
+            BindingChange::Unchanged => None,
         };
     }
 }

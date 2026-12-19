@@ -12,13 +12,13 @@ use windows::{
     core::{GUID, PCWSTR, PWSTR, w},
 };
 
-pub struct Policy(HANDLE);
+pub struct StrictRoute(HANDLE);
 
 // The dynamic engine is an OS handle without thread affinity. Only the owning
 // task closes it.
-unsafe impl Send for Policy {}
+unsafe impl Send for StrictRoute {}
 
-impl Drop for Policy {
+impl Drop for StrictRoute {
     fn drop(&mut self) {
         // Closing the session removes all its filters, including after a
         // partial install.
@@ -99,7 +99,7 @@ fn ipv6_destination(mask: &mut FWP_V6_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
     )
 }
 
-impl Policy {
+impl StrictRoute {
     pub fn install(index: u32, cfg: &TunOptions) -> io::Result<Self> {
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
