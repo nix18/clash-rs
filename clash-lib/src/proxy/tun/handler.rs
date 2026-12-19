@@ -1,7 +1,5 @@
 use super::{
-    datagram::handle_inbound_datagram,
-    dns,
-    network_watch::{NetworkWatch, NetworkWatcher},
+    bindings::Bindings, datagram::handle_inbound_datagram, dns,
     stream::handle_inbound_stream,
 };
 use crate::{
@@ -64,7 +62,7 @@ pub(crate) struct ClashHost {
 }
 
 impl TunHost for ClashHost {
-    type Network = NetworkWatcher<NetworkWatch>;
+    type Network = Bindings;
     type Registration = ReceivingTun;
 
     fn register(&self, index: u32) -> ReceivingTun {
@@ -72,13 +70,7 @@ impl TunHost for ClashHost {
     }
 
     fn network_changes(&self) -> Self::Network {
-        NetworkWatcher::start(self.bindings())
-    }
-}
-
-impl ClashHost {
-    pub(super) fn bindings(&self) -> NetworkWatch {
-        NetworkWatch::new(
+        Bindings::new(
             self.handler.interface.clone(),
             self.dispatcher.default_interface().clone(),
             self.handler.selection.clone(),
@@ -189,10 +181,8 @@ mod tests {
         )
     }
 
-    async fn stream(port: u16) -> anyhow::Result<TcpStream> {
+    fn syn(port: u16) -> Packet {
         use smoltcp::wire::{IpProtocol, Ipv4Packet, TcpPacket};
-        let (stack, mut listener, _udp) = NetStack::new();
-        let (mut input, _output) = stack.split();
         let mut wire = vec![0; 40];
         let mut ip = Ipv4Packet::new_unchecked(&mut wire[..]);
         ip.set_version(4);
@@ -211,7 +201,13 @@ mod tests {
         tcp.set_syn(true);
         tcp.set_window_len(1024);
         tcp.fill_checksum(&src, &dst);
-        input.send(Packet::new(wire)).await?;
+        Packet::new(wire)
+    }
+
+    async fn stream(port: u16) -> anyhow::Result<TcpStream> {
+        let (stack, mut listener, _udp) = NetStack::new();
+        let (mut input, _output) = stack.split();
+        input.send(syn(port)).await?;
         tokio::time::timeout(Duration::from_secs(3), listener.next())
             .await?
             .context("no TCP stream")
@@ -268,8 +264,14 @@ mod tests {
             .state
             .tcp_dns
             .try_acquire_many((dns::MAX_TCP_SESSIONS - 1).try_into()?)?;
-        let TcpAction::Local(local) = generation.clone().on_tcp(stream(5353).await?)
-        else {
+        let (stack, mut listener, _udp) = NetStack::new();
+        let (mut input, _output) = stack.split();
+        input.send(syn(5353)).await?;
+        let dns_stream =
+            tokio::time::timeout(Duration::from_secs(3), listener.next())
+                .await?
+                .context("no TCP DNS stream")?;
+        let TcpAction::Local(local) = generation.clone().on_tcp(dns_stream) else {
             anyhow::bail!("expected a local DNS session")
         };
         assert_eq!(generation.state.tcp_dns.available_permits(), 0);
@@ -277,7 +279,11 @@ mod tests {
             generation.clone().on_tcp(stream(5353).await?),
             TcpAction::Drop
         ));
-        drop(local);
+        let mut sessions = futures::stream::FuturesUnordered::new();
+        sessions.push(local);
+        assert!(futures::poll!(sessions.next()).is_pending());
+        assert_eq!(generation.state.tcp_dns.available_permits(), 0);
+        drop(sessions);
         assert_eq!(generation.state.tcp_dns.available_permits(), 1);
         let legacy = components("true").await?;
         let generation = legacy.tun_runner.host.handler().await;
