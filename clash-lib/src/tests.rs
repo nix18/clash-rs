@@ -7,6 +7,7 @@ static INIT: Once = Once::new();
 /// other, so a replaced configuration is never dropped.
 #[tokio::test(start_paused = true)]
 async fn stopped_components_stop_rule_providers() {
+    use crate::app::remote_content_manager::providers::rule_provider::RuleProvider;
     crate::setup_default_crypto_provider();
     let cwd = tempfile::tempdir().unwrap();
     let config = Config::Str(

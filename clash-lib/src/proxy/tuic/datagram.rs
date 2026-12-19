@@ -4,10 +4,8 @@ use std::sync::Arc;
 
 use tracing::debug;
 use wind_core::{
-    AppContext, FlowContext, Outbound,
-    hooks::Protocol,
-    rule::NetworkType,
-    udp::{UdpPacket as WindUdpPacket, UdpStream as WindUdpStream},
+    AppContext, FlowContext, Outbound, hooks::Protocol, rule::NetworkType,
+    udp::UdpStream as WindUdpStream,
 };
 use wind_tuic::quinn::outbound::TuicOutbound;
 
@@ -21,7 +19,7 @@ pub(super) fn new_datagram(
     outbound: Arc<TuicOutbound>,
     ctx: Arc<AppContext>,
     sess: &Session,
-) -> ChannelDatagram<WindUdpPacket, WindUdpPacket> {
+) -> impl crate::proxy::ProxyDatagram + use<> {
     let (send_tx, send_rx) = tokio::sync::mpsc::channel(32);
     let (recv_tx, recv_rx) = tokio::sync::mpsc::channel(32);
     let stream = WindUdpStream {

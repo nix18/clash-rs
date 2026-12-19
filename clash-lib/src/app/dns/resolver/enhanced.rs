@@ -460,6 +460,110 @@ impl EnhancedResolver {
     }
 }
 
+impl EnhancedResolver {
+    pub(super) async fn cached_for(&self, ip: net::IpAddr) -> Option<String> {
+        if let Some(lru) = &self.reverse_lookup_cache
+            && let Some(cached) = lru.read().await.peek(&ip)
+        {
+            trace!("reverse lookup cache hit: {cached} -> {ip}");
+            return Some(cached.clone());
+        }
+
+        None
+    }
+
+    pub(super) async fn exchange_message(
+        &self,
+        message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        let rv = self.exchange(message).await?;
+        let hostname = message
+            .queries
+            .first()
+            .ok_or_else(|| anyhow!("invalid query"))?
+            .name()
+            .to_utf8()
+            .trim_end_matches('.')
+            .to_owned();
+        let ip_list = EnhancedResolver::ip_list_of_message(&rv);
+        if !ip_list.is_empty() {
+            for ip in ip_list {
+                self.save_reverse_lookup(ip, hostname.clone()).await;
+            }
+        }
+        Ok(rv)
+    }
+
+    pub(super) async fn reset_upstreams(&self) {
+        futures::future::join_all(self.clients().iter().map(|c| c.reset())).await;
+    }
+
+    pub(super) async fn answers_with_fake_ip(&self, host: &str) -> bool {
+        if self.hosts_entry(host).is_some() {
+            return false;
+        }
+        self.fake_dns_for(host).is_some()
+    }
+
+    pub(super) fn fake_ip_enabled(&self) -> bool {
+        self.fake_dns.is_some()
+    }
+
+    pub(super) async fn local_response(
+        &self,
+        request: &op::Message,
+    ) -> Option<op::Message> {
+        let query = request.queries.first()?;
+        let kind = query.query_type();
+        if !matches!(kind, rr::RecordType::A | rr::RecordType::AAAA) {
+            return None;
+        }
+        let fqdn = query.name().to_ascii();
+        let host = fqdn.trim_end_matches('.');
+        let wants_v4 = kind == rr::RecordType::A;
+        let data = match self.hosts_entry(host) {
+            // Not saved for the reverse lookup: the dispatcher would dial the
+            // name, which a remote proxy resolves without `hosts`.
+            Some(ips) if wants_v4 => pick_v4(ips).map(rr::RData::from),
+            Some(ips) if self.ipv6() => pick_v6(ips).map(rr::RData::from),
+            Some(_) => None,
+            None => {
+                let pool = self.fake_dns_for(host)?;
+                if wants_v4 {
+                    pool.lookup_v4(host).await.map(rr::RData::from)
+                } else if self.ipv6() {
+                    pool.lookup_v6(host).await.map(rr::RData::from)
+                } else {
+                    None
+                }
+            }
+        };
+        let mut response = build_dns_response_message(request, true);
+        response.add_answers(data.map(|data| {
+            rr::Record::from_rdata(
+                query.name().clone(),
+                super::super::server::DEFAULT_DNS_SERVER_TTL,
+                data,
+            )
+        }));
+        Some(response)
+    }
+
+    pub(super) async fn is_fake_ip_range(&self, ip: std::net::IpAddr) -> bool {
+        let Some(pool) = self.fake_dns.as_ref().and_then(|fake| fake.pool(ip))
+        else {
+            return false;
+        };
+        pool.is_lease_ip(ip)
+    }
+
+    pub(super) async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
+        debug!("reverse lookup: {}", ip);
+        let pool = self.fake_dns.as_ref()?.pool(ip)?;
+        pool.reverse_lookup(ip).await
+    }
+}
+
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
     #[instrument(skip(self), level = "trace")]
@@ -563,14 +667,7 @@ impl ClashResolver for EnhancedResolver {
 
     #[instrument(skip(self))]
     async fn cached_for(&self, ip: net::IpAddr) -> Option<String> {
-        if let Some(lru) = &self.reverse_lookup_cache
-            && let Some(cached) = lru.read().await.peek(&ip)
-        {
-            trace!("reverse lookup cache hit: {cached} -> {ip}");
-            return Some(cached.clone());
-        }
-
-        None
+        self.cached_for(ip).await
     }
 
     async fn exchange_uncached(
@@ -583,22 +680,7 @@ impl ClashResolver for EnhancedResolver {
 
     #[instrument(skip(self), level = "trace")]
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message> {
-        let rv = self.exchange(message).await?;
-        let hostname = message
-            .queries
-            .first()
-            .unwrap()
-            .name()
-            .to_utf8()
-            .trim_end_matches('.')
-            .to_owned();
-        let ip_list = EnhancedResolver::ip_list_of_message(&rv);
-        if !ip_list.is_empty() {
-            for ip in ip_list {
-                self.save_reverse_lookup(ip, hostname.clone()).await;
-            }
-        }
-        Ok(rv)
+        self.exchange_message(message).await
     }
 
     fn ipv6(&self) -> bool {
@@ -617,13 +699,13 @@ impl ClashResolver for EnhancedResolver {
         Some(self.proxy_resolver.clone()?)
     }
 
+    async fn reset_connections(&self) {
+        self.reset_upstreams().await
+    }
+
     /// Clear DNS caches under memory pressure.
     /// - reverse_lookup_cache: cleared immediately (Arc<RwLock<LruCache>>)
     /// - lru_cache: ResponseCache replaced with a clean instance.
-    async fn reset_connections(&self) {
-        futures::future::join_all(self.clients().iter().map(|c| c.reset())).await;
-    }
-
     async fn clear_cache(&self) {
         if let Some(lru) = &self.reverse_lookup_cache {
             let mut guard = lru.write().await;
@@ -646,51 +728,15 @@ impl ClashResolver for EnhancedResolver {
     }
 
     async fn answers_with_fake_ip(&self, host: &str) -> bool {
-        if self.hosts_entry(host).is_some() {
-            return false;
-        }
-        self.fake_dns_for(host).is_some()
+        self.answers_with_fake_ip(host).await
     }
 
     fn fake_ip_enabled(&self) -> bool {
-        self.fake_dns.is_some()
+        self.fake_ip_enabled()
     }
 
     async fn local_response(&self, request: &op::Message) -> Option<op::Message> {
-        let query = request.queries.first()?;
-        let kind = query.query_type();
-        if !matches!(kind, rr::RecordType::A | rr::RecordType::AAAA) {
-            return None;
-        }
-        let fqdn = query.name().to_ascii();
-        let host = fqdn.trim_end_matches('.');
-        let wants_v4 = kind == rr::RecordType::A;
-        let data = match self.hosts_entry(host) {
-            // Not saved for the reverse lookup: the dispatcher would dial the
-            // name, which a remote proxy resolves without `hosts`.
-            Some(ips) if wants_v4 => pick_v4(ips).map(rr::RData::from),
-            Some(ips) if self.ipv6() => pick_v6(ips).map(rr::RData::from),
-            Some(_) => None,
-            None => {
-                let pool = self.fake_dns_for(host)?;
-                if wants_v4 {
-                    pool.lookup_v4(host).await.map(rr::RData::from)
-                } else if self.ipv6() {
-                    pool.lookup_v6(host).await.map(rr::RData::from)
-                } else {
-                    None
-                }
-            }
-        };
-        let mut response = build_dns_response_message(request, true);
-        response.add_answers(data.map(|data| {
-            rr::Record::from_rdata(
-                query.name().clone(),
-                super::super::server::DEFAULT_DNS_SERVER_TTL,
-                data,
-            )
-        }));
-        Some(response)
+        self.local_response(request).await
     }
 
     async fn is_fake_ip(&self, ip: std::net::IpAddr) -> bool {
@@ -702,17 +748,11 @@ impl ClashResolver for EnhancedResolver {
     }
 
     async fn is_fake_ip_range(&self, ip: std::net::IpAddr) -> bool {
-        let Some(pool) = self.fake_dns.as_ref().and_then(|fake| fake.pool(ip))
-        else {
-            return false;
-        };
-        pool.is_lease_ip(ip)
+        self.is_fake_ip_range(ip).await
     }
 
     async fn reverse_lookup(&self, ip: net::IpAddr) -> Option<String> {
-        debug!("reverse lookup: {}", ip);
-        let pool = self.fake_dns.as_ref()?.pool(ip)?;
-        pool.reverse_lookup(ip).await
+        self.reverse_lookup(ip).await
     }
 
     async fn flush_fakeip(&self) {

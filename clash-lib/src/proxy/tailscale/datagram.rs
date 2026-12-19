@@ -13,7 +13,7 @@ pub fn new_datagram(
     socket: ::tailscale::netstack::UdpSocket,
     device: Arc<::tailscale::Device>,
     resolver: ThreadSafeDNSResolver,
-) -> ChannelDatagram {
+) -> impl crate::proxy::ProxyDatagram + use<> {
     let local_addr = socket.local_addr();
     let local_addr_socks: SocksAddr = local_addr.into();
     let socket = Arc::new(socket);

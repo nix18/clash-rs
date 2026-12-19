@@ -1,7 +1,5 @@
 use crate::{
-    app::{
-        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver, net::OutboundInterface,
-    },
+    app::{dispatcher::Dispatcher, dns::resolver::Resolver, net::OutboundInterface},
     common::socket_mark::SocketMark,
     config::config::TunDnsHijack,
     proxy::{
@@ -16,7 +14,7 @@ use tracing::{debug, trace, warn};
 pub(crate) async fn handle_inbound_datagram(
     socket: watfaq_netstack::UdpSocket,
     dispatcher: Arc<Dispatcher>,
-    resolver: ThreadSafeDNSResolver,
+    resolver: Resolver,
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
     dns_hijack: TunDnsHijack,
@@ -35,7 +33,12 @@ pub(crate) async fn handle_inbound_datagram(
         ..Default::default()
     };
 
-    let session = dispatcher.datagram_session(sess, Box::new(udp_stream), None);
+    let session = dispatcher.datagram_session_with::<ChannelDatagram, Resolver>(
+        sess,
+        udp_stream,
+        None,
+        resolver.clone(),
+    );
 
     // dispatcher -> tun
     let to_tun = async move {
@@ -111,24 +114,24 @@ pub(crate) async fn handle_inbound_datagram(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, proxy::utils::test_utils::noop::NoopResolver};
+    use crate::{Config, app::dns::SystemResolver};
 
     #[tokio::test]
-    async fn dropping_udp_handler_releases_dns_worker_with_netstack_still_open() {
+    async fn dropping_udp_handler_releases_dns_worker_with_netstack_still_open()
+    -> anyhow::Result<()> {
         crate::setup_default_crypto_provider();
-        let cwd = tempfile::tempdir().unwrap();
-        let config = Config::Str("{}".into()).try_parse().unwrap();
+        let cwd = tempfile::tempdir()?;
+        let config = Config::Str("{}".into()).try_parse()?;
         let components =
             crate::create_components(cwd.path().into(), "cache.db", config, None)
-                .await
-                .unwrap();
+                .await?;
         let (_stack, _tcp, udp) = watfaq_netstack::NetStack::new();
-        let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
+        let resolver = Arc::new(SystemResolver::new(false)?);
         let worker = Arc::downgrade(&resolver);
         let mut handler = Box::pin(handle_inbound_datagram(
             udp,
             components.dispatcher,
-            resolver,
+            Resolver::System(resolver),
             None,
             None,
             TunDnsHijack::Udp53,
@@ -136,5 +139,6 @@ mod tests {
         assert!(futures::poll!(&mut handler).is_pending());
         drop(handler);
         assert!(worker.upgrade().is_none());
+        Ok(())
     }
 }

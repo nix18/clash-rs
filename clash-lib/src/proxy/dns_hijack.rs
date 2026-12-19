@@ -1,6 +1,8 @@
 //! DNS hijacking shared by the TUN and TPROXY inbounds.
 
-use crate::app::dns::{ThreadSafeDNSResolver, exchange_with_resolver};
+#[cfg(test)]
+use crate::app::dns::ThreadSafeDNSResolver;
+use crate::app::dns::{exchange_with_resolver, resolver::InboundResolver};
 use hickory_proto::op::{Message, ResponseCode};
 use std::{future::Future, io};
 use tokio::task::JoinSet;
@@ -14,7 +16,7 @@ const MAX_IN_FLIGHT: usize = 256;
 /// SERVFAIL right away instead of waiting for its own timeout; only a query
 /// that cannot be decoded gets no reply.
 pub(crate) async fn exchange(
-    resolver: &ThreadSafeDNSResolver,
+    resolver: &impl InboundResolver,
     wire: &[u8],
 ) -> io::Result<Vec<u8>> {
     let query = Message::from_vec(wire).map_err(io::Error::other)?;
@@ -70,15 +72,15 @@ fn fit_udp(query: &[u8], reply: Vec<u8>) -> Vec<u8> {
 
 /// Resolves hijacked queries in the background so a slow upstream does not
 /// stall the inbound's packet loop. Dropping it aborts pending queries.
-pub(crate) struct DnsHijacker {
-    resolver: ThreadSafeDNSResolver,
+pub(crate) struct DnsHijacker<R> {
+    resolver: R,
     tasks: JoinSet<()>,
     /// Set while queries are being dropped, so a burst logs one warning.
     saturated: bool,
 }
 
-impl DnsHijacker {
-    pub(crate) fn new(resolver: ThreadSafeDNSResolver) -> Self {
+impl<R: InboundResolver + 'static> DnsHijacker<R> {
+    pub(crate) fn new(resolver: R) -> Self {
         Self {
             resolver,
             tasks: JoinSet::new(),
