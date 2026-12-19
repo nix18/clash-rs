@@ -1,69 +1,23 @@
 use crate::config::config::TunConfig;
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-#[cfg(any(windows, target_os = "linux", test))]
-use std::net::IpAddr;
-
-/// The system policies only redirect port 53. Other ports can still be
-/// intercepted when ordinary routes deliver them to the stack.
-#[cfg(any(windows, target_os = "linux", test))]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) enum DnsRoutes {
-    #[default]
-    Disabled,
-    Udp53,
-    Destinations(Vec<IpAddr>),
-}
-
 #[cfg(windows)]
-#[derive(Clone)]
-pub(super) enum AdapterDns {
-    Disabled,
-    Servers(Vec<IpAddr>),
-}
+use oxi_tun::AdapterDns;
+#[cfg(any(windows, target_os = "linux"))]
+use oxi_tun::DnsRoutes;
+use oxi_tun::TunOptions;
 
-#[derive(Clone, Default)]
-#[cfg_attr(
-    any(
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "android",
-        target_env = "ohos"
-    ),
-    allow(
-        dead_code,
-        reason = "external fd platforms do not configure device addresses or MTU"
-    )
-)]
-pub(crate) struct TunOptions {
-    pub enable: bool,
-    pub stack: Option<String>,
-    pub device_id: String,
-    pub route_all: bool,
-    pub routes: Vec<IpNet>,
-    pub gateway: Ipv4Net,
-    pub gateway_v6: Option<Ipv6Net>,
-    pub mtu: Option<u16>,
-    #[cfg(target_os = "linux")]
-    pub so_mark: Option<u32>,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    pub route_table: u32,
-    #[cfg(any(windows, target_os = "linux", test))]
-    pub(super) dns_routes: DnsRoutes,
-    #[cfg(windows)]
-    pub(super) dns_mode: Option<AdapterDns>,
-    #[cfg(windows)]
-    pub intercept_dns: bool,
-    #[cfg(windows)]
-    pub strict_route: bool,
-    #[cfg(windows)]
-    pub strict_route_ipv6_exclusions: Vec<Ipv6Net>,
-    #[cfg(windows)]
-    pub auto_route: bool,
+impl From<oxi_tun::Error> for crate::Error {
+    fn from(error: oxi_tun::Error) -> Self {
+        match error {
+            oxi_tun::Error::Io(e) => Self::Io(e),
+            oxi_tun::Error::InvalidConfig(msg) => Self::InvalidConfig(msg),
+            oxi_tun::Error::Operation(msg) => Self::Operation(msg),
+        }
+    }
 }
 
 impl From<TunConfig> for TunOptions {
     fn from(cfg: TunConfig) -> Self {
-        #[cfg(any(windows, target_os = "linux", test))]
+        #[cfg(any(windows, target_os = "linux"))]
         use crate::config::config::TunDnsHijack;
         Self {
             enable: cfg.enable,
@@ -78,7 +32,7 @@ impl From<TunConfig> for TunOptions {
             so_mark: cfg.so_mark.map(u32::from),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             route_table: cfg.route_table,
-            #[cfg(any(windows, target_os = "linux", test))]
+            #[cfg(any(windows, target_os = "linux"))]
             dns_routes: match &cfg.dns_interception {
                 TunDnsHijack::Disabled => DnsRoutes::Disabled,
                 TunDnsHijack::Udp53 => DnsRoutes::Udp53,
@@ -118,7 +72,7 @@ impl From<TunConfig> for TunOptions {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
     use crate::session::Network;
@@ -169,7 +123,7 @@ mod tests {
         assert!(options.gateway_v6.is_none());
         assert_eq!(
             options.strict_route_ipv6_exclusions,
-            ["2001:db8::/32".parse::<Ipv6Net>()?]
+            ["2001:db8::/32".parse::<ipnet::Ipv6Net>()?]
         );
         Ok(())
     }
@@ -184,5 +138,105 @@ mod tests {
             };
             assert_eq!(TunOptions::from(cfg).so_mark, mark);
         }
+    }
+}
+
+#[cfg(all(windows, test))]
+mod windows_dns {
+    use oxi_tun::{TunOptions, dns_server_v4};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn native_dns_passes_both_adapter_addresses() -> anyhow::Result<()> {
+        use crate::config::{config::TunConfig, def::TunDnsMode};
+        use std::net::IpAddr;
+
+        let options = TunOptions::from(TunConfig {
+            gateway: "198.18.0.1/30".parse()?,
+            gateway_v6: Some("fd00::1/126".parse()?),
+            dns_mode: Some(TunDnsMode::Native),
+            ..Default::default()
+        });
+        let Some(oxi_tun::AdapterDns::Servers(servers)) = options.dns_mode else {
+            anyhow::bail!("expected native DNS servers");
+        };
+        assert_eq!(
+            servers,
+            ["198.18.0.2".parse::<IpAddr>()?, "fd00::2".parse()?]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_dns_uses_an_intercepted_ipv4_server() -> anyhow::Result<()> {
+        for (hijack, expected) in [
+            ("true", Some("1.1.1.1")),
+            ("['192.0.2.53:53', '1.1.1.1:53']", Some("1.1.1.1")),
+            ("['any:53']", Some("1.1.1.1")),
+            ("['[::]:53']", Some("1.1.1.1")),
+            ("['tcp://192.0.2.53:53']", Some("192.0.2.53")),
+            (
+                "['192.0.2.53:5353', '198.51.100.53:53']",
+                Some("198.51.100.53"),
+            ),
+            (
+                "['127.0.0.1:53', '224.0.0.1:53', '255.255.255.255:53']",
+                Some("198.18.0.2"),
+            ),
+            ("['198.18.0.1:53']", Some("198.18.0.2")),
+            ("['[2001:db8::53]:53']", Some("198.18.0.2")),
+            ("['any:5353']", Some("198.18.0.2")),
+            ("[]", None),
+            ("false", None),
+        ] {
+            let cfg: TunOptions = crate::Config::Str(format!(
+                "tun: {{gateway: 198.18.0.1/24, dns-hijack: {hijack}}}"
+            ))
+            .try_parse_strict()?
+            .tun
+            .into();
+            // The adapter's own DNS is a fallback for nonempty lists, only
+            // when Windows would send traffic for it through this interface.
+            if expected == Some("198.18.0.2") {
+                assert_eq!(
+                    dns_server_v4(&cfg, |ip| ip != Ipv4Addr::new(198, 18, 0, 2)),
+                    None
+                );
+            }
+            assert_eq!(
+                dns_server_v4(&cfg, |_| true),
+                expected.map(str::parse).transpose()?,
+                "{hijack}"
+            );
+        }
+        let cfg: TunOptions = crate::Config::Str(
+            "tun: {route-address: [192.0.2.0/24], dns-hijack: ['192.0.2.53:53']}"
+                .into(),
+        )
+        .try_parse_strict()?
+        .tun
+        .into();
+        assert_eq!(dns_server_v4(&cfg, |_| true), None);
+        Ok(())
+    }
+
+    #[test]
+    fn adapter_dns_skips_servers_routed_over_another_interface() -> anyhow::Result<()>
+    {
+        let cfg: TunOptions = crate::Config::Str(
+            "tun: {dns-hijack: ['any:53', '192.168.1.1:53', '1.1.1.1:53', \
+             '9.9.9.9:53']}"
+                .into(),
+        )
+        .try_parse_strict()?
+        .tun
+        .into();
+        let reachable = Ipv4Addr::new(9, 9, 9, 9);
+        assert_eq!(
+            dns_server_v4(&cfg, |ip| ip == reachable || ip.is_unspecified()),
+            Some(reachable)
+        );
+        assert_eq!(dns_server_v4(&cfg, |_| false), None);
+        Ok(())
     }
 }

@@ -67,7 +67,7 @@ trait TunHandler: Clone + Send + Sync + 'static {
 | [UDP 入口](../../../clash-lib/src/proxy/tun/datagram.rs) → `datagram_session` | 接收 `D: ProxyDatagram`，直接拆分具体的 `D`。TUN 调用点移除 `Box::new(udp_stream)`，禁止转回 `AnyDatagram`。 |
 | [ChannelDatagram](../../../clash-lib/src/proxy/datagram/channel.rs) | 当前默认编解码也经过 `Box<dyn Fn>`。为直通路径使用具体的恒等编解码类型，守卫使用具体类型或 `()`。共用现有背压、关闭和 permit 逻辑。 |
 | [DNS 构造](../../../clash-lib/src/app/dns/resolver/mod.rs) → [DNS 应答](../../../clash-lib/src/app/dns/server/handler.rs) 和连接重置 | 构造时保留 `Arc<SystemResolver>` 或 `Arc<EnhancedResolver>`，宿主用枚举匹配。TUN 的查询、应答和重置调用原生异步方法，避免穿过 `ThreadSafeDNSResolver` 或装箱的异步 trait 方法。旧接口转调同一份实现，共享缓存和连接池。 |
-| [Linux 策略路由](../../../clash-lib/src/proxy/tun/routes/linux.rs) | 将现有 `&dyn Fn(bool) -> PolicyEntry` 改成泛型辅助函数，保留两个地址族的规则顺序。 |
+| [Linux 策略路由](../../../oxi-tun/src/routes/linux.rs) | 将现有 `&dyn Fn(bool) -> PolicyEntry` 改成泛型辅助函数，保留两个地址族的规则顺序。 |
 
 验收覆盖 `oxi-tun`、ClashRS 的 TUN 适配器和共享函数中接收 TUN 流、数据报或 DNS 操作的部分。已有的通用出站协议选择、DNS 上游客户端内部和第三方运行时独立于本次拆分。宿主不能用具体外壳包住 trait object 再转调来满足验收。
 
@@ -101,12 +101,12 @@ trait TunHandler: Clone + Send + Sync + 'static {
 
 | 迁移对象 | 实现约束 |
 | --- | --- |
-| [设备](../../../clash-lib/src/proxy/tun/device.rs) | 区分新建设备、复用命名设备和外部 fd。保留 Android、iOS、tvOS、OpenHarmony 仅接收 fd 的限制，以及 Linux offload 回退、FreeBSD 创建失败保护和 Windows MSVC 的 Wintun 嵌入条件。 |
-| [路由](../../../clash-lib/src/proxy/tun/routes/) | 迁移 Linux rtnetlink、macOS route_manager、FreeBSD 路由 socket 与 FIB、Windows 路由。复用设备和外部 fd 跳过新增路由。保留部分失败回滚和残留规则恢复。 |
-| [Windows DNS](../../../clash-lib/src/proxy/tun/routes/windows.rs) | 新建设备先配置路由再设置 DNS，复用设备保留可达性判断。保留旧配置失败告警、显式模式错误传播以及 IPv6 写入失败后恢复 IPv4 的行为。 |
-| [Windows StrictRoute](../../../clash-lib/src/proxy/tun/strict_route.rs) | 复用 WFP 动态会话。保留 `InstallingPolicy` 对设备和阻塞安装任务的保护，安装成功后才能报告就绪。 |
+| [设备](../../../oxi-tun/src/device.rs) | 区分新建设备、复用命名设备和外部 fd。保留 Android、iOS、tvOS、OpenHarmony 仅接收 fd 的限制，以及 Linux offload 回退、FreeBSD 创建失败保护和 Windows MSVC 的 Wintun 嵌入条件。 |
+| [路由](../../../oxi-tun/src/routes/) | 迁移 Linux rtnetlink、macOS route_manager、FreeBSD 路由 socket 与 FIB、Windows 路由。复用设备和外部 fd 跳过新增路由。保留部分失败回滚和残留规则恢复。 |
+| [Windows DNS](../../../oxi-tun/src/routes/windows.rs) | 新建设备先配置路由再设置 DNS，复用设备保留可达性判断。保留旧配置失败告警、显式模式错误传播以及 IPv6 写入失败后恢复 IPv4 的行为。 |
+| [Windows StrictRoute](../../../oxi-tun/src/strict_route.rs) | 复用 WFP 动态会话。保留 `InstallingPolicy` 对设备和阻塞安装任务的保护，安装成功后才能报告就绪。 |
 
-同步迁移 TUN 专用依赖和 Linux [netlink 写入与转储操作](../../../clash-lib/src/app/net/sys/linux/mod.rs)。共享的系统路由查询仍供未启用 TUN 的宿主使用。逐项核对调用方，避免复制整套 `app::net` 或移除 WireGuard 仍使用的 `smoltcp`。
+同步迁移 TUN 专用依赖和 Linux [netlink 写入与转储操作](../../../oxi-tun/src/routes/netlink.rs)。共享的系统路由查询仍供未启用 TUN 的宿主使用。逐项核对调用方，避免复制整套 `app::net` 或移除 WireGuard 仍使用的 `smoltcp`。
 
 **验收**。对照三种设备来源的系统操作顺序。在每个安装步骤注入失败，验证失败步骤撤销部分修改，之前取得的资源只清理一次。平台测试随实现迁移，依赖 Clash YAML、运行时或出站 Socket 的集成断言留在宿主。
 
