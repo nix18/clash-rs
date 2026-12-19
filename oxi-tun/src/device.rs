@@ -24,8 +24,8 @@ impl PartialEq for ExternalDevice {
 }
 
 /// An open TUN device.
-pub struct Opened<G> {
-    pub device: Arc<tun_rs::AsyncDevice>,
+pub struct Opened<G, D = Arc<tun_rs::AsyncDevice>> {
+    pub device: D,
     #[cfg(windows)]
     pub index: std::io::Result<u32>,
     /// Created by this process, so closing it removes it.
@@ -151,7 +151,8 @@ pub fn validate_device_id(device_id: &str) -> Result<(), Error> {
 }
 
 /// Open (or create and set up) the TUN device configured in `cfg`.
-pub async fn open_device<G>(
+/// Run on the blocking pool, including any waits for interface changes.
+pub fn open_device<G>(
     register: impl FnOnce(u32) -> G,
     cfg: &TunOptions,
     #[cfg(unix)] retained_fd: &std::sync::OnceLock<ExternalDevice>,
@@ -179,7 +180,7 @@ pub async fn open_device<G>(
         DeviceSource::Fd(fd) => {
             open_fd(fd).map(|d| Opened::new(Arc::new(d), false, register))
         }
-        DeviceSource::Named(dev) => open_named(register, cfg, &dev).await,
+        DeviceSource::Named(dev) => open_named(register, cfg, &dev),
     }
 }
 
@@ -260,20 +261,18 @@ fn pending_removal(name: &str) -> Option<Arc<str>> {
 }
 
 #[cfg(windows)]
-async fn wait_for_pending_removal(name: &str) -> std::io::Result<()> {
+pub(super) fn wait_for_pending_removal(
+    name: &str,
+    removed: impl Fn(&str) -> bool,
+) -> std::io::Result<()> {
     while let Some(pending) = pending_removal(name) {
-        tokio::task::spawn_blocking(move || {
-            if !wait_until_name_removed(&pending) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("cannot confirm removal of TUN device {pending}"),
-                ));
-            }
-            clear_pending_removal(&pending);
-            Ok(())
-        })
-        .await
-        .map_err(std::io::Error::other)??;
+        if !removed(&pending) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("cannot confirm removal of TUN device {pending}"),
+            ));
+        }
+        clear_pending_removal(&pending);
     }
     Ok(())
 }
@@ -299,7 +298,7 @@ fn open_fd(fd: u32) -> Result<tun_rs::AsyncDevice, Error> {
     target_os = "android",
     target_env = "ohos"
 ))]
-async fn open_named<G>(
+fn open_named<G>(
     _register: impl FnOnce(u32) -> G,
     _cfg: &TunOptions,
     _dev: &NamedDevice,
@@ -339,10 +338,14 @@ mod desktop {
         created: bool,
         register: impl FnOnce(bool) -> T,
         configure: impl FnOnce() -> std::io::Result<()>,
+        rollback: impl FnOnce(T),
     ) -> Result<T, Error> {
         if created {
             let opened = register(true);
-            configure()?;
+            if let Err(e) = configure() {
+                rollback(opened);
+                return Err(e.into());
+            }
             Ok(opened)
         } else {
             configure()?;
@@ -352,14 +355,14 @@ mod desktop {
 
     /// Reuse the interface if it exists; otherwise create it, wait for the OS
     /// to list it, and add the configured routes.
-    pub(super) async fn open_named<G>(
+    pub(super) fn open_named<G>(
         register: impl FnOnce(u32) -> G,
         cfg: &TunOptions,
         dev: &NamedDevice,
     ) -> Result<Opened<G>, Error> {
         let name = dev.name.as_str();
         #[cfg(windows)]
-        super::wait_for_pending_removal(name).await?;
+        super::wait_for_pending_removal(name, super::wait_until_name_removed)?;
 
         if interface_exists(name).unwrap_or_default() {
             info!("tun device {} already exists, using it.", name);
@@ -374,6 +377,7 @@ mod desktop {
                             crate::routes::configure_existing_dns(cfg, name)?;
                             Ok(())
                         },
+                        drop,
                     );
                 }
                 // It may be the adapter of a previous process, which Wintun
@@ -383,14 +387,9 @@ mod desktop {
                     tracing::warn!(
                         "cannot open tun device {name} ({e}), recreating"
                     );
-                    let cfg = cfg.clone();
-                    let removed = tokio::task::spawn_blocking(move || {
-                        super::wait_until_removed(&cfg)
-                    })
-                    .await;
                     // Still there: it is not ours to set addresses and
                     // routes on.
-                    if !matches!(removed, Ok(true)) {
+                    if !super::wait_until_removed(cfg) {
                         return Err(e.into());
                     }
                 }
@@ -404,14 +403,37 @@ mod desktop {
         // is closed first and the interface destroyed after it.
         let created = CreatedInterface::create(name)?;
         let device = Arc::new(build_new(cfg, dev)?);
-        wait_until_visible(name).await?;
+        if let Err(e) = wait_until_visible(name) {
+            discard_created(cfg, device, ());
+            return Err(e);
+        }
         let opened = activate_named(
             true,
             |created| Opened::new(device, created, register),
             || maybe_add_routes(cfg, name),
+            |opened| discard_created(cfg, opened.device, opened.receiving),
         )?;
         created.keep();
         Ok(opened)
+    }
+
+    // Route installers roll back their own partial changes. Windows can
+    // still list the adapter after it has been closed.
+    fn discard_created<G>(
+        _cfg: &TunOptions,
+        device: Arc<tun_rs::AsyncDevice>,
+        receiving: G,
+    ) {
+        #[cfg(windows)]
+        let pending = super::mark_pending_removal(_cfg);
+        drop(device);
+        #[cfg(windows)]
+        if super::wait_until_removed(_cfg)
+            && let Some(pending) = pending
+        {
+            super::clear_pending_removal(&pending);
+        }
+        drop(receiving);
     }
 
     #[test]
@@ -436,6 +458,7 @@ mod desktop {
                     events.borrow_mut().push("setup");
                     Err(std::io::ErrorKind::PermissionDenied.into())
                 },
+                drop,
             );
             assert!(
                 matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
@@ -535,7 +558,7 @@ mod desktop {
 
     /// A freshly created interface may not be listed by the OS right away;
     /// routes can only be added once it is.
-    async fn wait_until_visible(name: &str) -> Result<(), Error> {
+    fn wait_until_visible(name: &str) -> Result<(), Error> {
         const ATTEMPTS: u32 = 40;
         const INTERVAL: Duration = Duration::from_millis(50);
 
@@ -547,7 +570,7 @@ mod desktop {
                 Err(e) => last_err = Some(e),
             }
             if attempt < ATTEMPTS {
-                tokio::time::sleep(INTERVAL).await;
+                std::thread::sleep(INTERVAL);
             }
         }
 
