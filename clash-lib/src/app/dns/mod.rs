@@ -33,7 +33,7 @@ pub use server::DnsRunner;
     feature = "tun",
     all(feature = "tproxy", any(target_os = "linux", target_os = "android"))
 ))]
-pub(crate) use server::exchange_with_resolver;
+pub use server::exchange_with_resolver;
 
 #[async_trait]
 pub trait Client: Sync + Send + Debug {

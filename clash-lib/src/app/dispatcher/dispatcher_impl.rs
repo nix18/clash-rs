@@ -2,7 +2,7 @@ use super::Tracker;
 use crate::{
     app::{
         dispatcher::relay::copy_bidirectional,
-        dns::resolver::InboundResolver,
+        dns::ClashResolver,
         net::{SharedOutboundInterface, get_interface_by_name},
         outbound::manager::ThreadSafeOutboundManager,
         router::{ArcRouter, RuleEntry},
@@ -12,8 +12,7 @@ use crate::{
         internal::proxy::{PROXY_DIRECT, PROXY_GLOBAL},
     },
     proxy::{
-        AnyDatagram, AnyOutboundHandler, OutboundHandler, OutboundType,
-        ProxyDatagram, ProxyStream,
+        AnyDatagram, AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType,
         datagram::{UdpPacket, is_sink_closed},
         utils::ToCanonical,
     },
@@ -145,35 +144,24 @@ impl Dispatcher {
     }
 
     #[instrument(skip(self, sess, lhs))]
-    pub async fn dispatch_stream<S: ProxyStream>(&self, sess: Session, lhs: S) {
+    pub async fn dispatch_stream(&self, sess: Session, lhs: AnyStream) {
         self.dispatch_stream_to(sess, lhs, None).await;
     }
 
-    pub(crate) async fn dispatch_stream_to<S: ProxyStream>(
-        &self,
-        sess: Session,
-        lhs: S,
-        proxy: Option<&str>,
-    ) {
-        self.dispatch_stream_with(sess, lhs, proxy, &self.resolver)
-            .await;
-    }
-
-    pub(crate) async fn dispatch_stream_with<S: ProxyStream>(
+    pub(crate) async fn dispatch_stream_to(
         &self,
         mut sess: Session,
-        mut lhs: S,
+        mut lhs: AnyStream,
         proxy: Option<&str>,
-        inbound: &impl InboundResolver,
     ) {
-        let dest: SocksAddr = match reverse_lookup(inbound, &sess.destination).await
-        {
-            Some(dest) => dest,
-            None => {
-                debug!("failed to resolve destination {}", sess);
-                return;
-            }
-        };
+        let dest: SocksAddr =
+            match reverse_lookup(&self.resolver, &sess.destination).await {
+                Some(dest) => dest,
+                None => {
+                    debug!("failed to resolve destination {}", sess);
+                    return;
+                }
+            };
 
         sess.destination = dest.clone();
 
@@ -327,25 +315,12 @@ impl Dispatcher {
         close_sender
     }
 
-    pub(crate) fn datagram_session<D: ProxyDatagram + 'static>(
+    pub(crate) fn datagram_session(
         &self,
         sess: Session,
-        udp_inbound: D,
+        udp_inbound: AnyDatagram,
         proxy: Option<String>,
-    ) -> impl Future<Output = ()> + Send + use<D> {
-        self.datagram_session_with(sess, udp_inbound, proxy, self.resolver.clone())
-    }
-
-    pub(crate) fn datagram_session_with<
-        D: ProxyDatagram + 'static,
-        R: InboundResolver,
-    >(
-        &self,
-        sess: Session,
-        udp_inbound: D,
-        proxy: Option<String>,
-        inbound: R,
-    ) -> impl Future<Output = ()> + Send + use<D, R> {
+    ) -> impl Future<Output = ()> + Send + use<> {
         let outbound_handle_guard = TimeoutUdpSessionManager::new();
 
         let router = self.router.clone();
@@ -463,7 +438,7 @@ impl Dispatcher {
                 };
                 // Resolved on every packet: a fake IP can be reassigned to
                 // another domain while a flow is cached.
-                let Some(dest) = reverse_lookup(&inbound, &packet.dst_addr).await
+                let Some(dest) = reverse_lookup(&resolver, &packet.dst_addr).await
                 else {
                     debug!("failed to resolve destination {}", packet.dst_addr);
                     continue;
@@ -486,7 +461,7 @@ impl Dispatcher {
                     dest,
                     mode,
                     &router,
-                    &inbound,
+                    &resolver,
                     &default_interface,
                     proxy.as_deref(),
                 ));
@@ -679,7 +654,7 @@ async fn route_udp_flow(
     dest: SocksAddr,
     mode: RunMode,
     router: &ArcRouter,
-    resolver: &impl InboundResolver,
+    resolver: &ThreadSafeDNSResolver,
     default_interface: &SharedOutboundInterface,
     proxy: Option<&str>,
 ) -> (RouteKey, CachedRoute) {
@@ -926,7 +901,7 @@ async fn relay_udp_session<W, R>(
 }
 
 pub(crate) async fn reverse_lookup(
-    resolver: &impl InboundResolver,
+    resolver: &Arc<dyn ClashResolver>,
     dst: &SocksAddr,
 ) -> Option<SocksAddr> {
     let (host, port) = match dst {
@@ -2202,7 +2177,7 @@ mod tests {
             (ip == active_fake).then(|| "example.com".to_owned())
         });
 
-        let resolver: ThreadSafeDNSResolver = Arc::new(mock);
+        let resolver: Arc<dyn ClashResolver> = Arc::new(mock);
 
         // Active fake IP resolves back to its domain.
         let resolved =

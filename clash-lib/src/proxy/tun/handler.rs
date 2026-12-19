@@ -5,7 +5,7 @@ use super::{
 use crate::{
     app::{
         dispatcher::Dispatcher,
-        dns::resolver::Resolver,
+        dns::ThreadSafeDNSResolver,
         net::{
             InterfaceSelection, OutboundInterface, ReceivingTun,
             SharedOutboundInterface,
@@ -23,42 +23,32 @@ use tokio::sync::Semaphore;
 use tracing::debug;
 
 #[derive(Clone)]
-pub(crate) struct ClashHandler {
+pub(super) struct ClashHost {
     interface: SharedOutboundInterface,
     selection: InterfaceSelection,
-    resolver: Resolver,
+    dispatcher: Arc<Dispatcher>,
+    resolver: ThreadSafeDNSResolver,
     hijack: TunDnsHijack,
     mark: Option<SocketMark>,
 }
 
-impl ClashHandler {
-    pub(crate) fn new(
+impl ClashHost {
+    pub(super) fn new(
         cfg: &TunConfig,
         interface: SharedOutboundInterface,
         selection: InterfaceSelection,
-        resolver: Resolver,
+        dispatcher: Arc<Dispatcher>,
+        resolver: ThreadSafeDNSResolver,
     ) -> Self {
         Self {
             interface,
             selection,
+            dispatcher,
             resolver,
             hijack: cfg.dns_interception.clone(),
             mark: cfg.so_mark,
         }
     }
-
-    pub(crate) fn with_dispatcher(self, dispatcher: Arc<Dispatcher>) -> ClashHost {
-        ClashHost {
-            handler: self,
-            dispatcher,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ClashHost {
-    handler: ClashHandler,
-    dispatcher: Arc<Dispatcher>,
 }
 
 impl TunHost for ClashHost {
@@ -71,10 +61,10 @@ impl TunHost for ClashHost {
 
     fn network_changes(&self) -> Self::Network {
         Bindings::new(
-            self.handler.interface.clone(),
+            self.interface.clone(),
             self.dispatcher.default_interface().clone(),
-            self.handler.selection.clone(),
-            self.handler.resolver.clone(),
+            self.selection.clone(),
+            self.resolver.clone(),
         )
     }
 }
@@ -86,10 +76,10 @@ impl HandlerFactory for ClashHost {
         Generation {
             state: Arc::new(GenerationState {
                 dispatcher: self.dispatcher.clone(),
-                interface: self.handler.interface.read().await.clone(),
-                resolver: self.handler.resolver.clone(),
-                mark: self.handler.mark,
-                hijack: self.handler.hijack.clone(),
+                interface: self.interface.read().await.clone(),
+                resolver: self.resolver.clone(),
+                mark: self.mark,
+                hijack: self.hijack.clone(),
                 tcp_dns: Arc::new(Semaphore::new(dns::MAX_TCP_SESSIONS)),
             }),
         }
@@ -97,14 +87,14 @@ impl HandlerFactory for ClashHost {
 }
 
 #[derive(Clone)]
-pub(crate) struct Generation {
+pub(super) struct Generation {
     state: Arc<GenerationState>,
 }
 
 struct GenerationState {
     dispatcher: Arc<Dispatcher>,
     interface: Option<OutboundInterface>,
-    resolver: Resolver,
+    resolver: ThreadSafeDNSResolver,
     mark: Option<SocketMark>,
     hijack: TunDnsHijack,
     tcp_dns: Arc<Semaphore>,
@@ -136,7 +126,6 @@ impl TunHandler for Generation {
         TcpAction::Forward(handle_inbound_stream(
             stream,
             self.state.dispatcher.clone(),
-            self.state.resolver.clone(),
             self.state.interface.clone(),
             self.state.mark,
         ))
@@ -210,13 +199,13 @@ mod tests {
                 .await?;
         let host = &runtime.tun_runner.host;
         let old = host.handler().await;
-        assert!(matches!(old.state.resolver, Resolver::System(_)));
-        assert!(Arc::ptr_eq(
-            &old.state.resolver.shared(),
-            &runtime.dns_resolver
+        assert!(matches!(
+            old.state.resolver.kind(),
+            crate::app::dns::ResolverKind::System
         ));
+        assert!(Arc::ptr_eq(&old.state.resolver, &runtime.dns_resolver));
         assert!(old.state.interface.is_none());
-        *host.handler.interface.write().await = Some(snapshot());
+        *host.interface.write().await = Some(snapshot());
         let next = host.handler().await;
         assert!(
             matches!(&next.state.interface,Some(OutboundInterface::Explicit(i)) if i.index==42)
@@ -260,9 +249,9 @@ mod tests {
             crate::create_components(cwd.path().into(), "cache.db", cfg, None)
                 .await?;
         let host = &runtime.tun_runner.host;
-        *host.handler.interface.write().await = Some(snapshot());
+        *host.interface.write().await = Some(snapshot());
         let generation = host.handler().await;
-        *host.handler.interface.write().await = None;
+        *host.interface.write().await = None;
         let TcpAction::Forward(forward) =
             generation.clone().on_tcp(stream(443).await?)
         else {
@@ -390,12 +379,14 @@ mod tests {
     #[tokio::test]
     async fn udp_dns_uses_the_runtime_fake_ip_pool_and_preserves_addresses()
     -> anyhow::Result<()> {
-        use crate::app::dns::resolver::InboundResolver;
         let runtime = components("['192.0.2.53:5353']").await?;
         let generation = runtime.tun_runner.host.handler().await;
-        let resolver: &Resolver = &generation.state.resolver;
-        assert!(matches!(resolver, Resolver::Enhanced(_)));
-        assert!(Arc::ptr_eq(&resolver.shared(), &runtime.dns_resolver));
+        let resolver = &generation.state.resolver;
+        assert!(matches!(
+            resolver.kind(),
+            crate::app::dns::ResolverKind::Clash
+        ));
+        assert!(Arc::ptr_eq(resolver, &runtime.dns_resolver));
         let (stack, _tcp, udp) = NetStack::new();
         let (mut input, mut output) = stack.split();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

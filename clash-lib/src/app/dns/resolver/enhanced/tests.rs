@@ -127,7 +127,7 @@ async fn fake_ip_aaaa_uses_the_ipv4_pool_without_querying_upstream() {
     resolver.fake_dns = Some(fakeip::FakeDns {
         ipv4: Some(fakeip::Pool::new(
             "198.18.0.0/16".parse().unwrap(),
-            fakeip::Storage::Memory(fakeip::InMemStore::new(8)),
+            Box::new(fakeip::InMemStore::new(8)),
         )),
         ipv6: None,
         skipped_hostnames: skipped,
@@ -1222,8 +1222,6 @@ fn ip_list_of_message_skips_malformed_records() {
 /// Scripted upstream for the tests below.
 #[derive(Debug)]
 struct FakeUpstream {
-    #[cfg(feature = "tun")]
-    resets: std::sync::atomic::AtomicUsize,
     /// `None` = transport error
     reply: Option<(op::ResponseCode, Option<Ipv4Addr>)>,
     truncated: bool,
@@ -1242,8 +1240,6 @@ impl FakeUpstream {
     ) -> Self {
         Self {
             reply,
-            #[cfg(feature = "tun")]
-            resets: Default::default(),
             truncated: false,
             delay: std::time::Duration::from_millis(delay_ms),
             calls: Default::default(),
@@ -1266,12 +1262,6 @@ impl FakeUpstream {
 
 #[async_trait::async_trait]
 impl crate::dns::Client for FakeUpstream {
-    #[cfg(feature = "tun")]
-    async fn reset(&self) {
-        self.resets
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-
     fn id(&self) -> String {
         "fake".into()
     }
@@ -1299,37 +1289,6 @@ impl crate::dns::Client for FakeUpstream {
         }
         Ok(response)
     }
-}
-
-#[cfg(feature = "tun")]
-#[tokio::test]
-async fn tun_exchange_and_reset_share_the_listener_cache_and_clients()
--> anyhow::Result<()> {
-    use crate::app::dns::{resolver::Resolver, server::exchange_with_resolver};
-    use std::sync::atomic::Ordering;
-    let upstream = FakeUpstream::answer(Ipv4Addr::new(192, 0, 2, 8), 0);
-    let mut enhanced = EnhancedResolver::with_main(vec![upstream.clone()]);
-    enhanced.lru_cache =
-        Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
-    enhanced.reverse_lookup_cache = Some(Arc::new(tokio::sync::RwLock::new(
-        lru_time_cache::LruCache::with_capacity(16),
-    )));
-    let resolver = Resolver::Enhanced(Arc::new(enhanced));
-    let listener = resolver.shared();
-    let request = a_query("cached.example.");
-    let response = exchange_with_resolver(&resolver, &request).await?;
-    let cached = exchange_with_resolver(&listener, &request).await?;
-    assert_eq!(response.answers, cached.answers);
-    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        listener.cached_for([192, 0, 2, 8].into()).await.as_deref(),
-        Some("cached.example")
-    );
-    resolver.reset_connections().await;
-    assert_eq!(upstream.resets.load(Ordering::SeqCst), 1);
-    listener.reset_connections().await;
-    assert_eq!(upstream.resets.load(Ordering::SeqCst), 2);
-    Ok(())
 }
 
 fn a_query(name: &str) -> op::Message {
@@ -1592,11 +1551,8 @@ async fn rule_sets_select_nameservers_and_skip_fake_ip() {
 #[tokio::test]
 async fn fallback_filter_rules_pick_the_servers() -> anyhow::Result<()> {
     use crate::{
-        app::remote_content_manager::providers::{
-            Provider,
-            rule_provider::{
-                RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
-            },
+        app::remote_content_manager::providers::rule_provider::{
+            RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
         },
         config::def::RuleSetBehavior,
     };

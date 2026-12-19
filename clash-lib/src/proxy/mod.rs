@@ -134,7 +134,7 @@ impl ProxyStream for tokio::net::TcpStream {
     }
 }
 
-impl<S: ProxyStream + ?Sized> ProxyStream for Box<S> {
+impl ProxyStream for AnyStream {
     #[cfg(all(target_os = "linux", feature = "zero_copy"))]
     fn underlying_socket(&mut self) -> Option<&mut tokio::net::TcpStream> {
         (**self).underlying_socket()

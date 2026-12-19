@@ -6,7 +6,7 @@ use oxi_tun::{BindingChange, LinkEvents, NetworkBindings, NetworkObserver};
 use tracing::{debug, info};
 
 use crate::app::{
-    dns::resolver::Resolver,
+    dns::ThreadSafeDNSResolver,
     net::{InterfaceSelection, OutboundInterface, SharedOutboundInterface, sys},
 };
 
@@ -21,9 +21,11 @@ impl LinkEvents for sys::EventSource {
     }
 }
 
-impl NetworkObserver<OutboundInterface> for Resolver {
+struct ResetDns(ThreadSafeDNSResolver);
+
+impl NetworkObserver<OutboundInterface> for ResetDns {
     async fn observe(&mut self, _: &OutboundInterface) {
-        self.reset_connections().await;
+        self.0.reset_connections().await;
     }
 }
 
@@ -40,7 +42,7 @@ pub(crate) struct Bindings {
     /// What the dispatcher uses, published with `iface`.
     dispatch_iface: SharedOutboundInterface,
     selection: InterfaceSelection,
-    resolver: Resolver,
+    resolver: ThreadSafeDNSResolver,
 }
 
 impl Bindings {
@@ -48,7 +50,7 @@ impl Bindings {
         iface: SharedOutboundInterface,
         dispatch_iface: SharedOutboundInterface,
         selection: InterfaceSelection,
-        resolver: Resolver,
+        resolver: ThreadSafeDNSResolver,
     ) -> Self {
         Self {
             iface,
@@ -69,7 +71,7 @@ impl NetworkBindings for Bindings {
         impl NetworkObserver<OutboundInterface>,
         impl NetworkObserver<OutboundInterface>,
     ) {
-        (self.resolver.clone(), Diagnostics)
+        (ResetDns(self.resolver.clone()), Diagnostics)
     }
 
     fn open(&mut self) -> io::Result<Self::Source> {
@@ -166,7 +168,7 @@ mod tests {
                 .await?;
         let mut watch = runtime.tun_runner.host.network_changes();
         assert!(matches!(watch.selection, InterfaceSelection::Explicit(_)));
-        assert!(Arc::ptr_eq(&watch.resolver.shared(), &runtime.dns_resolver));
+        assert!(Arc::ptr_eq(&watch.resolver, &runtime.dns_resolver));
         let BindingChange::Reset(snapshot) = watch.refresh(true).await else {
             anyhow::bail!("expected DNS refresh without a rebind");
         };
@@ -181,9 +183,7 @@ mod tests {
         crate::setup_default_crypto_provider();
         let local = local_interface()?;
         let previous = stale(&local);
-        let resolver = Resolver::System(Arc::new(
-            crate::app::dns::resolver::SystemResolver::new(false)?,
-        ));
+        let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
         let iface = Arc::new(RwLock::new(Some(previous.clone())));
         let dispatch = Arc::new(RwLock::new(Some(previous.clone())));
         let mut watch = Bindings::new(

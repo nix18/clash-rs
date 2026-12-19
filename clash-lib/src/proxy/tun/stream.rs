@@ -4,14 +4,13 @@ use std::sync::Arc;
 use tracing::debug;
 
 use crate::{
-    app::{dispatcher::Dispatcher, dns::resolver::Resolver, net::OutboundInterface},
+    app::{dispatcher::Dispatcher, net::OutboundInterface},
     session::{Network, Session, Type},
 };
 
 pub(crate) async fn handle_inbound_stream(
     stream: oxi_tun::TcpStream,
     dispatcher: Arc<Dispatcher>,
-    resolver: Resolver,
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
 ) {
@@ -31,7 +30,5 @@ pub(crate) async fn handle_inbound_stream(
     };
 
     debug!("new tun TCP session assigned: {}", sess);
-    dispatcher
-        .dispatch_stream_with::<oxi_tun::TcpStream>(sess, stream, None, &resolver)
-        .await;
+    dispatcher.dispatch_stream(sess, Box::new(stream)).await;
 }

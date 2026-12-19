@@ -1,8 +1,8 @@
 # TUN 重构计划 · 在 ClashRS workspace 中拆出 oxi-tun
 
-先让 `oxi-tun` 能脱离 ClashRS 打开设备、管理系统路由、驱动协议栈并交付流量。ClashRS 通过适配器接收 TCP 连接和 UDP 数据报，继续负责 DNS 应答、代理分流和配置重载。**从第一个迁移 PR 起，TUN 控制面、数据面及宿主适配器全部使用静态分发。** 后续内置插件也遵守这一约束。
+先让 `oxi-tun` 能脱离 ClashRS 打开设备、管理系统路由、驱动协议栈并交付流量。ClashRS 通过适配器接收 TCP 连接和 UDP 数据报，继续负责 DNS 应答、代理分流和配置重载。本次拆分沿用 ClashRS 现有的分发方式，静态分发留待后续独立评估。
 
-首版作为 [workspace](../../../Cargo.toml) 成员，继承 workspace 版本并设置 `publish = false`。保留现有 YAML、平台默认行为和 `TunReload` 语义。内部 `TunRunner::new` 改为接收具体处理器。暂不拆仓、发布、增加协议栈后端或开放第三方插件 ABI。
+首版作为 [workspace](../../../Cargo.toml) 成员，继承 workspace 版本并设置 `publish = false`。保留现有 YAML、平台默认行为和 `TunReload` 语义。保留 `TunRunner::new` 的参数，由 runner 在内部装配宿主适配器。暂不拆仓、发布、增加协议栈后端或开放第三方插件 ABI。
 
 ## 依赖与职责
 
@@ -26,58 +26,27 @@ clash-lib  (feature = "tun")
 
 **依赖约束**。`oxi-tun` 的生产、测试和示例均不得依赖 `clash-lib`。首版沿用 [watfaq-netstack](../../../clash-netstack/Cargo.toml) 的流和 socket 类型，由 `oxi-tun` 重导出实际需要的类型。[ProxyStream 实现](../../../clash-lib/src/proxy/mod.rs) 留在宿主。关闭 `clash-lib/tun` 时不引入 `oxi-tun`。
 
-## 静态分发契约
+## 宿主接口与流量交付
 
-参考 Wind `747592c` 中的 [SessionDispatch](https://github.com/rust-proxy/wind/blob/747592c163e59e65abe553f2c84bc44a97bd506a/crates/wind-core/src/dispatcher.rs#L302-L315)、[UdpStream<R>](https://github.com/rust-proxy/wind/blob/747592c163e59e65abe553f2c84bc44a97bd506a/crates/wind-core/src/udp.rs#L16-L51) 和 [Resolver](https://github.com/rust-proxy/wind/blob/747592c163e59e65abe553f2c84bc44a97bd506a/crates/wind-core/src/resolve.rs#L9-L23)。只借鉴具体类型沿调用链传递的做法。Wind 的启动工厂和部分 Hook 仍使用 trait object，TUN 不沿用这些接口，也不增加 Wind 依赖。
+[`TunHost`](../../../oxi-tun/src/tun.rs) 负责登记设备、提供网络绑定。[`HandlerFactory`](../../../oxi-tun/src/forward.rs) 在协议栈启动或重建时创建一份处理器。ClashRS 的 [`ClashHost`](../../../clash-lib/src/proxy/tun/handler.rs) 在此时读取出站接口快照。旧连接继续使用所属代的快照，接口切换时由核心取消旧代。
 
-- **编译期组合**。由 `Tun<H: TunHandler>` 持有具体宿主类型。用关联类型表达事件源、登记守卫等随宿主变化的资源。共享状态用 `Arc<H>` 或其他具体类型。测试替身和回显示例也通过泛型接入。
-- **运行期选择**。平台实现用 `cfg`，可选功能用 `Option<T>`，配置决定的有限实现用枚举和穷尽 `match`。每个分支直接调用具体实现。禁止用函数指针表、擦除类型的回调或异构注册表选择实现。
-- **异步调用**。使用原生 `async fn` 或 `fn … -> impl Future<Output = T> + Send`，独立任务的 Future 自持数据并满足 `'static`。禁止 `dyn Trait`、`BoxFuture`、`.boxed()` 和会擦除 Future 类型的 `#[async_trait]`。具体类型的堆分配与动态分发分别审查。
+- **TCP**。`TunHandler::on_tcp` 接收 `TcpStream`。宿主先判断是否接管 DNS，再返回 `TcpAction`。核心为 `Forward` 启动可取消的任务，在当代会话集合中轮询 `Local`，对 `Drop` 直接释放连接。DNS 容量许可随本地任务完成或取消而释放。
+- **UDP**。每代调用一次 `run_udp`，将 `UdpSocket` 交给宿主。宿主处理组播过滤、DNS 接管和普通数据报转发，沿用已有的背压与关闭逻辑。
+- **DNS**。宿主共享运行时的 `ThreadSafeDNSResolver`。DNS 应答、Fake IP 反查和网络变化后的连接重置使用同一份状态。`oxi-tun` 无需了解解析器类型。
 
-### 流量交付
+### 为后续静态分发保留边界
 
-每代绑定一个具体的处理器。TCP 先同步判定归属，再由核心按返回值调度。两种 Future 分别保留具体类型，声明示意如下。
+`oxi-tun` 的公共接口只交付协议栈类型。ClashRS 在 [TCP 入口](../../../clash-lib/src/proxy/tun/stream.rs) 调用 `dispatch_stream` 时装箱流，在 [UDP 入口](../../../clash-lib/src/proxy/tun/datagram.rs) 调用 `datagram_session` 时装箱通道。`AnyStream`、`AnyDatagram` 和 DNS 类型都留在宿主侧。
 
-```rust
-use std::future::Future;
-
-enum TcpAction<F, L> {
-    Forward(F),
-    Local(L),
-    Drop,
-}
-
-trait TunHandler: Clone + Send + Sync + 'static {
-    fn on_tcp(self, stream: TcpStream) -> TcpAction<
-        impl Future<Output = ()> + Send + 'static,
-        impl Future<Output = ()> + Send + 'static,
-    >;
-
-    fn run_udp(self, socket: UdpSocket) -> impl Future<Output = ()> + Send + 'static;
-}
-```
-
-核心为每条 TCP 连接克隆轻量处理器。`Forward` 进入受代际取消保护的任务，`Local` 加入当代 `FuturesUnordered<L>`，`Drop` 直接结束。宿主在返回 `Local` 前取得服务容量许可，完成或取消时随 Future 释放。UDP 每代只调用一次 `run_udp`，整个收发循环持有具体 socket。单次调用返回的 Future 类型固定，多个本地服务在同一异步块内匹配。
-
-### 现有动态分发的迁移清单
-
-| 位置 | 迁移要求 |
-| --- | --- |
-| [TCP 入口](../../../clash-lib/src/proxy/tun/stream.rs) → [Dispatcher](../../../clash-lib/src/app/dispatcher/dispatcher_impl.rs) → [relay](../../../clash-lib/src/app/dispatcher/relay/mod.rs) | 将入站参数沿调用链改为 `S: ProxyStream`。TUN 直接传入具体流，直到双向复制仍保留 `S`。保留 Linux 零拷贝能力判断。 |
-| [UDP 入口](../../../clash-lib/src/proxy/tun/datagram.rs) → `datagram_session` | 接收 `D: ProxyDatagram`，直接拆分具体的 `D`。TUN 调用点移除 `Box::new(udp_stream)`，禁止转回 `AnyDatagram`。 |
-| [ChannelDatagram](../../../clash-lib/src/proxy/datagram/channel.rs) | 当前默认编解码也经过 `Box<dyn Fn>`。为直通路径使用具体的恒等编解码类型，守卫使用具体类型或 `()`。共用现有背压、关闭和 permit 逻辑。 |
-| [DNS 构造](../../../clash-lib/src/app/dns/resolver/mod.rs) → [DNS 应答](../../../clash-lib/src/app/dns/server/handler.rs) 和连接重置 | 构造时保留 `Arc<SystemResolver>` 或 `Arc<EnhancedResolver>`，宿主用枚举匹配。TUN 的查询、应答和重置调用原生异步方法，避免穿过 `ThreadSafeDNSResolver` 或装箱的异步 trait 方法。旧接口转调同一份实现，共享缓存和连接池。 |
-| [Linux 策略路由](../../../oxi-tun/src/routes/linux.rs) | 将现有 `&dyn Fn(bool) -> PolicyEntry` 改成泛型辅助函数，保留两个地址族的规则顺序。 |
-
-验收覆盖 `oxi-tun`、ClashRS 的 TUN 适配器和共享函数中接收 TUN 流、数据报或 DNS 操作的部分。已有的通用出站协议选择、DNS 上游客户端内部和第三方运行时独立于本次拆分。宿主不能用具体外壳包住 trait object 再转调来满足验收。
+后续若性能分析显示这些调用值得优化，可分别改造 TCP relay、UDP 通道或解析器。每次只替换对应的宿主调用链，验证分配次数、吞吐、构建时间和二进制大小。当前沿用共享 Dispatcher、ChannelDatagram 和 resolver 的接口，避免为未来的实现维护两套路径。
 
 ## 迁移顺序
 
-每个 PR 都要保留可运行的 ClashRS 入口。先在原位置消除待迁移路径上的动态分发，再移动实现。同一 PR 切换调用方、迁移对应测试并删除旧路径。禁止临时引入 trait object 过渡。阶段 1–4 完成即可交付独立 crate。阶段 5–6 不阻塞拆分。
+每个 PR 都要保留可运行的 ClashRS 入口。在同一 PR 切换调用方、迁移对应测试并删除旧路径。阶段 1–4 完成即可交付独立 crate。阶段 5–6 不阻塞拆分。
 
 | 阶段 | 交付物 | 合入条件 |
 | --- | --- | --- |
-| 1 | 在现有模块内隔离宿主依赖 | TCP、UDP、DNS 和登记守卫均接入具体实现 |
+| 1 | 在现有模块内隔离宿主依赖 | 设备登记和流量处理经宿主接口接入，复用现有分发与解析逻辑 |
 | 2 | 创建 `oxi-tun`，迁移设备与平台策略 | 现有 runner 通过新 crate 打开和清理设备 |
 | 3 | 迁移转发、生命周期与网络监听 | 新 crate 能独立运行，ClashRS 使用同一套代码 |
 | 4 | 收敛 ClashRS 适配层 | 独立回显示例和真实重载路径均通过验证 |
@@ -90,7 +59,7 @@ trait TunHandler: Clone + Send + Sync + 'static {
 
 - **配置**。从 `TunConfig` 提取设备、路由和系统 DNS 所需的值。保留 Linux mark 的未指定与显式零值之分，以及 Windows 严格路由的 IPv6 排除项。平台层不读取 Clash 的配置枚举或 resolver。
 - **接收接口登记**。保留 [app::net::sys](../../../clash-lib/src/app/net/sys/mod.rs) 中唯一的 `ReceivingTun` 登记表。宿主按接口索引登记，库持有具体的 RAII 守卫。路由安装前登记，清理完成后释放。缺少索引的外部 fd 沿用现有处理。验证同一索引多次登记、释放其中一个后，[出站 Socket](../../../clash-lib/src/proxy/utils/socket_helpers.rs) 和 [Windows 接口选择](../../../clash-lib/src/app/net/sys/windows/route_table.rs) 仍能排除该 TUN。
-- **流量交付**。按迁移清单分别改造 TCP、UDP 和 DNS。组件装配时先用具体 resolver 构造 ClashRS 处理器，再为仍需旧接口的消费者转换共享引用。每代处理器绑定当代出站接口快照。保留其他 inbound 的现有调用方式，验证共享代码在两种调用方式下都能工作。
+- **流量交付**。由 `TunRunner` 把现有 Dispatcher 和共享 resolver 交给 `ClashHost`。每代处理器绑定出站接口快照，沿用现有 Session 构造和 DNS 应答路径。其他入站保持原样。
 - **网络绑定**。宿主保留 [InterfaceSelection](../../../clash-lib/src/app/net/mod.rs) 和运行时共享接口。通过窄接口提供绑定刷新结果，保留显式选择与自动检测的区别。核心只需知道是否重建以及下一代使用哪个处理器。
 
 用同一组配置验证控制面和数据面。布尔值 `dns-hijack: true` 只接管 UDP 53，列表按地址与端口匹配 TCP/UDP。非 53 端口流量进入 TUN 后仍能被接管，不能据此扩大 Linux 的 53 端口策略路由。关闭 DNS 劫持不应关闭网络变化后的上游连接重置。
@@ -118,7 +87,7 @@ trait TunHandler: Clone + Send + Sync + 'static {
 
 - **TCP**。接入循环同时轮询新流和当代本地会话集合。即使没有新连接也要推进 [TCP DNS](../../../clash-lib/src/proxy/tun/dns.rs)。保留多帧交换与逐帧超时。禁止在 accept 循环等待单条连接的 I/O。
 - **UDP**。[双向循环](../../../clash-lib/src/proxy/tun/datagram.rs) 保留组播过滤、[DnsHijacker](../../../clash-lib/src/proxy/dns_hijack.rs) 和 `ChannelDatagram::channel(32)`。TCP 与 UDP DNS 各限 256，满载时丢弃新命中项，不回落到普通转发。
-- **L3**。保留批量上限 128、批末 flush、Linux offload、Windows 背压重试和连续 64 次读失败的退出条件。普通 UDP 不增加逐包复制、分配或动态分发。
+- **L3**。保留批量上限 128、批末 flush、Linux offload、Windows 背压重试和连续 64 次读失败的退出条件。普通 UDP 保持原有逐包处理流程。
 
 ### 3B · 接管一次启停
 
@@ -163,11 +132,7 @@ trait TunHandler: Clone + Send + Sync + 'static {
 
 ## 验证与交付
 
-**静态分发是每个迁移 PR 的合入条件。** 对改动的路径逐项验证。
-
-1. 检查 trait object、类型别名、回调字段、宏展开和泛型实参，跟踪到实际调用点。即使 `AnyStream` 实现了 `ProxyStream`，以它实例化泛型仍不合格。
-2. 用编译期类型断言核对真实 TUN 的 TCP 入站流、UDP 通道与 resolver。用同一套泛型接口编译 ClashRS、回显示例和测试替身。验证本地会话满载、取消释放、UDP 背压与关闭、TCP 半关闭、两种 resolver 和网络重置。
-3. 对照迁移前后的分配次数、吞吐、构建时间和二进制大小。性能结果用于评估代价，静态分发仍须通过类型和调用链检查。
+核对宿主与库的依赖方向，确保回显示例可以独立编译。验证本地会话满载、取消释放、UDP 背压与关闭、TCP 半关闭、解析器状态共享和网络切换。检查接口切换前后的会话绑定与资源回收顺序。
 
 创建 crate 时同步核对 [benchmark 路径过滤](../../workflows/benchmark.yml)、[发版清单](../../workflows/release.yml)、Cargo.lock 和 workspace 成员说明。将 `oxi-tun/**` 纳入 TUN 基准触发范围。下列命令在仓库根目录运行。`-p oxi-tun` 从阶段 2 开始使用，回显示例从阶段 4 开始检查。
 

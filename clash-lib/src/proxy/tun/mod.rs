@@ -5,7 +5,6 @@ mod handler;
 #[cfg(all(test, target_os = "linux"))]
 mod linux_tests;
 mod options;
-pub(crate) use handler::ClashHandler;
 pub(crate) use oxi_tun::validate_device_id;
 pub mod runner;
 pub(crate) use runner::{TunReload, TunRunner};

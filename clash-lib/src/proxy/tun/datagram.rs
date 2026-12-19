@@ -1,5 +1,7 @@
 use crate::{
-    app::{dispatcher::Dispatcher, dns::resolver::Resolver, net::OutboundInterface},
+    app::{
+        dispatcher::Dispatcher, dns::ThreadSafeDNSResolver, net::OutboundInterface,
+    },
     common::socket_mark::SocketMark,
     config::config::TunDnsHijack,
     proxy::{
@@ -14,7 +16,7 @@ use tracing::{debug, trace, warn};
 pub(crate) async fn handle_inbound_datagram(
     socket: oxi_tun::UdpSocket,
     dispatcher: Arc<Dispatcher>,
-    resolver: Resolver,
+    resolver: ThreadSafeDNSResolver,
     interface: Option<OutboundInterface>,
     so_mark: Option<SocketMark>,
     dns_hijack: TunDnsHijack,
@@ -33,12 +35,7 @@ pub(crate) async fn handle_inbound_datagram(
         ..Default::default()
     };
 
-    let session = dispatcher.datagram_session_with::<ChannelDatagram, Resolver>(
-        sess,
-        udp_stream,
-        None,
-        resolver.clone(),
-    );
+    let session = dispatcher.datagram_session(sess, Box::new(udp_stream), None);
 
     // dispatcher -> tun
     let to_tun = async move {
@@ -166,7 +163,7 @@ mod tests {
         let mut handler = Box::pin(handle_inbound_datagram(
             udp,
             components.dispatcher,
-            Resolver::Enhanced(resolver),
+            resolver,
             None,
             None,
             TunDnsHijack::Udp53,

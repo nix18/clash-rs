@@ -1,4 +1,4 @@
-use crate::{app::dns::resolver::Resolver, proxy::dns_hijack::exchange};
+use crate::{app::dns::ThreadSafeDNSResolver, proxy::dns_hijack::exchange};
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -6,7 +6,7 @@ pub(super) const MAX_TCP_SESSIONS: usize = 256;
 
 pub(super) async fn serve_tcp(
     mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-    resolver: &Resolver,
+    resolver: &ThreadSafeDNSResolver,
 ) -> io::Result<()> {
     loop {
         tokio::time::timeout(watfaq_dns::DEFAULT_DNS_SERVER_TIMEOUT, async {
@@ -38,7 +38,7 @@ mod tests {
     async fn tcp_dns_exchanges_multiple_frames_on_one_stream() -> anyhow::Result<()>
     {
         let (mut client, server) = tokio::io::duplex(128);
-        let resolver = Resolver::System(Arc::new(SystemResolver::new(false)?));
+        let resolver: ThreadSafeDNSResolver = Arc::new(SystemResolver::new(false)?);
         let exchange_frames = async {
             for id in [42, 43] {
                 let mut query = Message::query();

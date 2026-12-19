@@ -26,9 +26,7 @@ use crate::{
             handlers::{proxy::test_delay, utils::DelayRequest},
         },
         outbound::manager::ThreadSafeOutboundManager,
-        remote_content_manager::providers::{
-            Provider, proxy_provider::ArcProxyProvider, rule_provider::RuleProvider,
-        },
+        remote_content_manager::providers::proxy_provider::ArcProxyProvider,
         router::ArcRouter,
     },
     proxy::AnyOutboundHandler,

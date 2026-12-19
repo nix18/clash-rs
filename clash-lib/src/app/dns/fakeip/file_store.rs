@@ -1,5 +1,7 @@
 use std::net::IpAddr;
 
+use async_trait::async_trait;
+
 use crate::app::profile::ThreadSafeCacheFile;
 
 use super::Store;
@@ -15,6 +17,7 @@ impl FileStore {
     }
 }
 
+#[async_trait]
 impl Store for FileStore {
     async fn get_by_host(&mut self, host: &str) -> Option<IpAddr> {
         self.cache.fake_ip_for(host, self.ipv6).await
@@ -30,6 +33,10 @@ impl Store for FileStore {
 
     async fn exist(&self, ip: IpAddr) -> bool {
         self.cache.fake_host_for(ip).await.is_some()
+    }
+
+    async fn copy_to(&self, #[allow(unused)] store: &mut Box<dyn Store>) {
+        // NO-OP
     }
 
     async fn flush(&mut self) {

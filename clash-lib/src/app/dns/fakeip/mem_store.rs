@@ -3,6 +3,8 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
+use async_trait::async_trait;
+
 use super::Store;
 
 /// Behind a sync mutex so reverse lookups, which run under the pool's read
@@ -55,6 +57,7 @@ impl Maps {
     }
 }
 
+#[async_trait]
 impl Store for InMemStore {
     async fn get_by_host(&mut self, host: &str) -> Option<IpAddr> {
         let mut maps = self.maps();
@@ -94,6 +97,11 @@ impl Store for InMemStore {
         maps.itoh
             .peek(&ip)
             .is_some_and(|host| maps.htoi.peek(host).copied() == Some(ip))
+    }
+
+    async fn copy_to(&self, #[allow(unused)] store: &mut Box<dyn Store>) {
+        // TODO: copy
+        // NOTE: use file based persistence store
     }
 
     async fn flush(&mut self) {

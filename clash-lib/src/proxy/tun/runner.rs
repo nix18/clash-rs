@@ -1,13 +1,20 @@
 //! ClashRS TUN activation and configuration reload.
 
-#[cfg(test)]
 use std::sync::Arc;
 
-use oxi_tun::{Tun, TunOptions};
+use oxi_tun::Tun;
 use tracing::error;
 
 use super::handler::ClashHost;
-use crate::Error;
+use crate::{
+    Error,
+    app::{
+        dispatcher::Dispatcher,
+        dns::ThreadSafeDNSResolver,
+        net::{InterfaceSelection, SharedOutboundInterface},
+    },
+    config::config::TunConfig,
+};
 
 pub(crate) struct TunRunner {
     inner: Tun<ClashHost>,
@@ -18,7 +25,14 @@ pub(crate) struct TunRunner {
 }
 
 impl TunRunner {
-    pub(crate) fn new(cfg: TunOptions, host: ClashHost) -> Self {
+    pub(crate) fn new(
+        cfg: TunConfig,
+        interface: SharedOutboundInterface,
+        selection: InterfaceSelection,
+        dispatcher: Arc<Dispatcher>,
+        resolver: ThreadSafeDNSResolver,
+    ) -> Self {
+        let host = ClashHost::new(&cfg, interface, selection, dispatcher, resolver);
         #[cfg(test)]
         reload_tests::built();
         Self {
@@ -26,7 +40,7 @@ impl TunRunner {
             host: host.clone(),
             #[cfg(test)]
             activation: tokio::sync::Mutex::new(()),
-            inner: Tun::new(cfg, host),
+            inner: Tun::new(cfg.into(), host),
         }
     }
 

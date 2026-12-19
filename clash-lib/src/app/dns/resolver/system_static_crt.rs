@@ -13,13 +13,6 @@ pub struct SystemResolver {
 
 /// Bug in libc, use tokio impl instead: https://sourceware.org/bugzilla/show_bug.cgi?id=10652
 impl SystemResolver {
-    pub(super) async fn exchange_message(
-        &self,
-        _: &hickory_proto::op::Message,
-    ) -> anyhow::Result<hickory_proto::op::Message> {
-        Err(anyhow::anyhow!("unsupported"))
-    }
-
     pub fn new(ipv6: bool) -> anyhow::Result<Self> {
         Ok(Self {
             inner: TokioResolver::builder_tokio()?.build()?,
@@ -90,9 +83,9 @@ impl ClashResolver for SystemResolver {
 
     async fn exchange(
         &self,
-        request: &hickory_proto::op::Message,
+        _: &hickory_proto::op::Message,
     ) -> anyhow::Result<hickory_proto::op::Message> {
-        self.exchange_message(request).await
+        Err(anyhow::anyhow!("unsupported"))
     }
 
     fn ipv6(&self) -> bool {

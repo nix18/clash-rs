@@ -2,6 +2,7 @@ use std::net;
 
 use crate::common::trie;
 
+use async_trait::async_trait;
 use tokio::sync::RwLock;
 
 mod file_store;
@@ -10,56 +11,15 @@ mod mem_store;
 pub use file_store::FileStore;
 pub use mem_store::InMemStore;
 
+#[async_trait]
 pub trait Store: Sync + Send {
     async fn get_by_host(&mut self, host: &str) -> Option<net::IpAddr>;
     async fn get_by_ip(&self, ip: net::IpAddr) -> Option<String>;
     async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str);
     async fn exist(&self, ip: net::IpAddr) -> bool;
     #[allow(dead_code)]
-    async fn copy_to(&self, _store: &mut Self) {}
+    async fn copy_to(&self, store: &mut Box<dyn Store>);
     async fn flush(&mut self);
-}
-
-pub enum Storage {
-    File(FileStore),
-    Memory(InMemStore),
-}
-
-impl Store for Storage {
-    async fn get_by_host(&mut self, host: &str) -> Option<net::IpAddr> {
-        match self {
-            Self::Memory(s) => s.get_by_host(host).await,
-            Self::File(s) => s.get_by_host(host).await,
-        }
-    }
-
-    async fn get_by_ip(&self, ip: net::IpAddr) -> Option<String> {
-        match self {
-            Self::Memory(s) => s.get_by_ip(ip).await,
-            Self::File(s) => s.get_by_ip(ip).await,
-        }
-    }
-
-    async fn put_by_ip(&mut self, ip: net::IpAddr, host: &str) {
-        match self {
-            Self::Memory(s) => s.put_by_ip(ip, host).await,
-            Self::File(s) => s.put_by_ip(ip, host).await,
-        }
-    }
-
-    async fn exist(&self, ip: net::IpAddr) -> bool {
-        match self {
-            Self::Memory(s) => s.exist(ip).await,
-            Self::File(s) => s.exist(ip).await,
-        }
-    }
-
-    async fn flush(&mut self) {
-        match self {
-            Self::Memory(s) => s.flush().await,
-            Self::File(s) => s.flush().await,
-        }
-    }
 }
 
 pub struct FakeDns {
@@ -101,19 +61,19 @@ impl FakeDns {
     }
 }
 
-pub struct Pool<S = Storage> {
+pub struct Pool {
     ipnet: ipnet::IpNet,
     first: u128,
     last: u128,
     reserved: Vec<net::IpAddr>,
-    leased: RwLock<Leased<S>>,
+    leased: RwLock<Leased>,
 }
 
-struct Leased<S> {
+struct Leased {
     next: u128,
     /// Set once a scan finds no free lease; new hosts then recycle `next`.
     full: bool,
-    store: S,
+    store: Box<dyn Store>,
 }
 
 impl Pool {
@@ -132,6 +92,22 @@ impl Pool {
         }
     }
 
+    /// Prefix sizes are validated by FakeIpRange before pool construction.
+    pub fn new(ipnet: ipnet::IpNet, store: Box<dyn Store>) -> Self {
+        let (first, last) = Self::leases(ipnet).into_inner();
+        Self {
+            ipnet,
+            first,
+            last,
+            reserved: Vec::new(),
+            leased: RwLock::new(Leased {
+                next: first,
+                full: false,
+                store,
+            }),
+        }
+    }
+
     fn ip_at(net: ipnet::IpNet, addr: u128) -> net::IpAddr {
         match net {
             ipnet::IpNet::V4(_) => net::Ipv4Addr::from_bits(addr as u32).into(),
@@ -146,27 +122,9 @@ impl Pool {
         Self::leases(net)
             .filter(move |&addr| !reserved.contains(&Self::ip_at(net, addr)))
     }
-}
-
-impl<S: Store> Pool<S> {
-    /// Prefix sizes are validated by FakeIpRange before pool construction.
-    pub fn new(ipnet: ipnet::IpNet, store: S) -> Self {
-        let (first, last) = Pool::leases(ipnet).into_inner();
-        Self {
-            ipnet,
-            first,
-            last,
-            reserved: Vec::new(),
-            leased: RwLock::new(Leased {
-                next: first,
-                full: false,
-                store,
-            }),
-        }
-    }
 
     pub(super) fn with_reserved(mut self, reserved: &[net::IpAddr]) -> Option<Self> {
-        let mut leases = Pool::available_leases(self.ipnet, reserved);
+        let mut leases = Self::available_leases(self.ipnet, reserved);
         self.first = leases.next()?;
         self.last = leases.next_back().unwrap_or(self.first);
         self.leased.get_mut().next = self.first;
@@ -174,8 +132,8 @@ impl<S: Store> Pool<S> {
         Some(self)
     }
 
-    fn take_next(&self, leased: &mut Leased<S>) -> net::IpAddr {
-        let ip = Pool::ip_at(self.ipnet, leased.next);
+    fn take_next(&self, leased: &mut Leased) -> net::IpAddr {
+        let ip = Self::ip_at(self.ipnet, leased.next);
         loop {
             leased.next = if leased.next == self.last {
                 self.first
@@ -184,7 +142,7 @@ impl<S: Store> Pool<S> {
             };
             if !self
                 .reserved
-                .contains(&Pool::ip_at(self.ipnet, leased.next))
+                .contains(&Self::ip_at(self.ipnet, leased.next))
             {
                 return ip;
             }
@@ -264,12 +222,11 @@ mod tests {
 
     use crate::{app::dns::fakeip::mem_store::InMemStore, common::trie};
 
-    use super::{FakeDns, Pool, Store};
-    use anyhow::Context;
+    use super::{FakeDns, Pool};
 
     #[tokio::test]
-    async fn tun_broadcast_is_skipped_for_cached_new_and_recycled_leases()
-    -> anyhow::Result<()> {
+    async fn tun_broadcast_is_skipped_for_cached_new_and_recycled_leases() {
+        use super::Store;
         for prefix in [29, 30] {
             let config = crate::Config::Str(format!(
                 "tun: {{enable: true, stack: mixed}}\ndns: {{fake-ip-range: \
@@ -282,16 +239,11 @@ mod tests {
             let mut store = InMemStore::new(16);
             store.put_by_ip(broadcast.into(), "old.test").await;
             let pool = Pool::new(
-                config
-                    .dns
-                    .fake_ip_range
-                    .0
-                    .context("missing IP range")?
-                    .into(),
-                store,
+                config.dns.fake_ip_range.0.unwrap().into(),
+                Box::new(store),
             )
             .with_reserved(&config.dns.tun_reserved_ips)
-            .context("empty lease pool")?;
+            .unwrap();
             assert_eq!(pool.reverse_lookup(broadcast.into()).await, None);
             assert!(!pool.is_fake_ip(broadcast.into()).await);
             assert_eq!(
@@ -302,12 +254,12 @@ mod tests {
                 assert_ne!(pool.lookup(&format!("{i}.test")).await, broadcast);
             }
         }
-        Ok(())
     }
 
     #[tokio::test]
     async fn adapter_dns_and_broadcast_are_excluded_from_cached_and_recycled_leases()
-    -> anyhow::Result<()> {
+    {
+        use super::Store;
         let yaml = "ipv6: true\ndns: {enable: true, ipv6: true, enhanced-mode: \
                     fake-ip, fake-ip-range: '198.18.0.1/29', fake-ip-range6: \
                     'fd00::/125', nameserver: [192.0.2.53]}\ntun: {enable: true, \
@@ -328,9 +280,9 @@ mod tests {
             );
             let mut store = InMemStore::new(16);
             store.put_by_ip(dns, "cached.test").await;
-            let pool = Pool::new(net, store)
+            let pool = Pool::new(net, Box::new(store))
                 .with_reserved(reserved)
-                .context("empty lease pool")?;
+                .unwrap();
             assert_eq!(pool.reverse_lookup(dns).await, None);
             assert!(!pool.is_fake_ip(dns).await);
             assert!(!reserved.contains(&pool.lookup("cached.test").await));
@@ -351,7 +303,6 @@ mod tests {
                 .to_string()
                 .contains("no addresses available for fake IP leases")
         );
-        Ok(())
     }
 
     #[tokio::test]
@@ -359,7 +310,7 @@ mod tests {
         let net = "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fff9/125"
             .parse()
             .unwrap();
-        let pool = Pool::new(net, InMemStore::new(8));
+        let pool = Pool::new(net, Box::new(InMemStore::new(8)));
         let first = pool.lookup("first.test").await;
         assert_eq!(
             first,
@@ -386,7 +337,7 @@ mod tests {
     #[tokio::test]
     async fn test_inmem_basic() {
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
-        let store = InMemStore::new(10);
+        let store = Box::new(InMemStore::new(10));
         let pool = Pool::new(ipnet, store);
 
         let first = pool.lookup("foo.com").await;
@@ -410,7 +361,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_inmem_cycle_used() {
-        let store = InMemStore::new(10);
+        let store = Box::new(InMemStore::new(10));
 
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
         let pool = Pool::new(ipnet, store);
@@ -436,7 +387,7 @@ mod tests {
     #[tokio::test]
     async fn lookup_is_case_insensitive() {
         let ipnet = "192.168.0.0/29".parse::<ipnet::IpNet>().unwrap();
-        let pool = Pool::new(ipnet, InMemStore::new(10));
+        let pool = Pool::new(ipnet, Box::new(InMemStore::new(10)));
         let ip = pool.lookup("Example.COM").await;
         assert_eq!(pool.lookup("example.com.").await, ip);
         assert_eq!(pool.lookup("EXAMPLE.com").await, ip);
@@ -450,7 +401,10 @@ mod tests {
     async fn full_pool_recycles_without_rescanning() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use async_trait::async_trait;
+
         struct Counting(InMemStore, Arc<AtomicUsize>);
+        #[async_trait]
         impl super::Store for Counting {
             async fn get_by_host(&mut self, host: &str) -> Option<net::IpAddr> {
                 self.0.get_by_host(host).await
@@ -469,6 +423,8 @@ mod tests {
                 self.0.exist(ip).await
             }
 
+            async fn copy_to(&self, _: &mut Box<dyn super::Store>) {}
+
             async fn flush(&mut self) {
                 self.0.flush().await
             }
@@ -477,7 +433,7 @@ mod tests {
         let probes = Arc::new(AtomicUsize::new(0));
         let ipnet = "192.168.0.0/28".parse::<ipnet::IpNet>().unwrap();
         let store = Counting(InMemStore::new(64), probes.clone());
-        let pool = Pool::new(ipnet, store);
+        let pool = Pool::new(ipnet, Box::new(store));
         // 14 leases: .2 through .15.
         let mut first = Vec::new();
         for i in 0..14 {
@@ -500,7 +456,7 @@ mod tests {
     async fn reverse_lookup_keeps_a_mapping_recent() {
         // A pool far larger than the store, as with IPv6 ranges.
         let ipnet = "fd00::/64".parse::<ipnet::IpNet>().unwrap();
-        let pool = Pool::new(ipnet, InMemStore::new(3));
+        let pool = Pool::new(ipnet, Box::new(InMemStore::new(3)));
         let used = pool.lookup("used.test").await;
         pool.lookup("a.test").await;
         pool.lookup("b.test").await;
@@ -544,7 +500,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_pool_max_cache_size() {
-        let store = InMemStore::new(2);
+        let store = Box::new(InMemStore::new(2));
 
         let ipnet = "192.168.0.0/24".parse::<ipnet::IpNet>().unwrap();
         let pool = Pool::new(ipnet, store);
@@ -561,7 +517,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "copy not implemented"]
     async fn test_pool_clone() {
-        let store = InMemStore::new(2);
+        let store = Box::new(InMemStore::new(2));
 
         let ipnet = "192.168.0.0/24".parse::<ipnet::IpNet>().unwrap();
         let mut pool = Pool::new(ipnet, store);
@@ -571,7 +527,7 @@ mod tests {
         assert_eq!(first, net::IpAddr::from([192, 168, 0, 2]));
         assert_eq!(last, net::IpAddr::from([192, 168, 0, 3]));
 
-        let store = InMemStore::new(2);
+        let store = Box::new(InMemStore::new(2));
 
         let mut new_pool = Pool::new(ipnet, store);
 
@@ -587,7 +543,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_is_fake_ip_excludes_broadcast_and_unallocated() {
-        let store = InMemStore::new(10);
+        let store = Box::new(InMemStore::new(10));
 
         // Use 198.18.0.0/16 (the default fake-ip-range) to mirror the real
         // production setup described in the bug report, where the TUN gateway
@@ -635,7 +591,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_fake_ip_flush() {
-        let store = InMemStore::new(10);
+        let store = Box::new(InMemStore::new(10));
         let ipnet = "198.18.0.0/16".parse::<ipnet::IpNet>().unwrap();
         let pool = Pool::new(ipnet, store);
 
@@ -668,7 +624,7 @@ mod tests {
 
         let v4_pool = Pool::new(
             config.dns.fake_ip_range.0.unwrap().into(),
-            InMemStore::new(2),
+            Box::new(InMemStore::new(2)),
         )
         .with_reserved(&config.dns.tun_reserved_ips)
         .unwrap();
@@ -697,7 +653,7 @@ mod tests {
 
         let v6_pool = Pool::new(
             config.dns.fake_ip_range6.0.unwrap().into(),
-            InMemStore::new(2),
+            Box::new(InMemStore::new(2)),
         );
         let leased_v6 = v6_pool.lookup("v6.example").await;
         v6_pool.flush().await;

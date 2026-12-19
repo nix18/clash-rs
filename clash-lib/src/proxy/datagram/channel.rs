@@ -1,6 +1,7 @@
 use super::UdpPacket;
 use futures::{Sink, Stream};
 use std::{
+    any::Any,
     fmt, io,
     pin::Pin,
     task::{Context, Poll, ready},
@@ -8,49 +9,19 @@ use std::{
 use tokio::sync::mpsc;
 use tokio_util::sync::PollSender;
 
-pub struct Identity;
-
-trait Codec<T, R> {
-    fn encode(&self, packet: UdpPacket) -> io::Result<T>;
-    fn decode(&self, item: R) -> Option<UdpPacket>;
-}
-
-impl Codec<UdpPacket, UdpPacket> for Identity {
-    fn encode(&self, packet: UdpPacket) -> io::Result<UdpPacket> {
-        Ok(packet)
-    }
-
-    fn decode(&self, item: UdpPacket) -> Option<UdpPacket> {
-        Some(item)
-    }
-}
-
-impl<T, R, E, D> Codec<T, R> for (E, D)
-where
-    E: Fn(UdpPacket) -> io::Result<T>,
-    D: Fn(R) -> Option<UdpPacket>,
-{
-    fn encode(&self, packet: UdpPacket) -> io::Result<T> {
-        self.0(packet)
-    }
-
-    fn decode(&self, item: R) -> Option<UdpPacket> {
-        self.1(item)
-    }
-}
+type Encode<T> = Box<dyn Fn(UdpPacket) -> io::Result<T> + Send + Sync>;
+type Decode<R> = Box<dyn Fn(R) -> Option<UdpPacket> + Send + Sync>;
 
 /// Datagram backed by a pair of channels to a task that owns the
 /// actual transport. `T` is sent to the task, `R` is received from it.
-pub struct ChannelDatagram<T = UdpPacket, R = UdpPacket, C = Identity, G = ()> {
+pub struct ChannelDatagram<T = UdpPacket, R = UdpPacket> {
     tx: PollSender<T>,
     rx: mpsc::Receiver<R>,
     reserved: bool,
-    codec: C,
-    _guard: G,
+    encode: Encode<T>,
+    decode: Decode<R>,
+    _guard: Option<Box<dyn Any + Send + Sync>>,
 }
-
-// No field is structurally pinned.
-impl<T, R, C, G> Unpin for ChannelDatagram<T, R, C, G> {}
 
 impl ChannelDatagram {
     /// Connect a dispatcher datagram to the inbound's request sender and reply
@@ -69,41 +40,26 @@ impl ChannelDatagram {
     }
 
     pub fn new(tx: mpsc::Sender<UdpPacket>, rx: mpsc::Receiver<UdpPacket>) -> Self {
-        Self::from_parts(tx, rx, Identity)
-    }
-
-    /// Encoding may reject a packet and decoding may discard one.
-    #[cfg_attr(
-        not(any(
-            feature = "tuic",
-            feature = "naive",
-            feature = "shadowquic",
-            test
-        )),
-        allow(dead_code)
-    )]
-    pub fn with_codec<T: Send + 'static, R, E, D>(
-        tx: mpsc::Sender<T>,
-        rx: mpsc::Receiver<R>,
-        encode: E,
-        decode: D,
-    ) -> ChannelDatagram<T, R, (E, D)>
-    where
-        E: Fn(UdpPacket) -> io::Result<T>,
-        D: Fn(R) -> Option<UdpPacket>,
-    {
-        ChannelDatagram::from_parts(tx, rx, (encode, decode))
+        Self::with_codec(tx, rx, Ok, Some)
     }
 }
 
-impl<T: Send + 'static, R, C> ChannelDatagram<T, R, C> {
-    fn from_parts(tx: mpsc::Sender<T>, rx: mpsc::Receiver<R>, codec: C) -> Self {
+impl<T: Send + 'static, R: Send + 'static> ChannelDatagram<T, R> {
+    /// `encode` maps an outgoing packet (an error rejects it); `decode` maps an
+    /// incoming item (`None` drops it).
+    pub fn with_codec(
+        tx: mpsc::Sender<T>,
+        rx: mpsc::Receiver<R>,
+        encode: impl Fn(UdpPacket) -> io::Result<T> + Send + Sync + 'static,
+        decode: impl Fn(R) -> Option<UdpPacket> + Send + Sync + 'static,
+    ) -> Self {
         Self {
             tx: PollSender::new(tx),
             rx,
             reserved: false,
-            codec,
-            _guard: (),
+            encode: Box::new(encode),
+            decode: Box::new(decode),
+            _guard: None,
         }
     }
 
@@ -112,21 +68,13 @@ impl<T: Send + 'static, R, C> ChannelDatagram<T, R, C> {
         not(any(feature = "naive", feature = "tailscale", feature = "wireguard")),
         allow(dead_code)
     )]
-    pub fn with_guard<G: Send + Sync + 'static>(
-        self,
-        guard: G,
-    ) -> ChannelDatagram<T, R, C, G> {
-        ChannelDatagram {
-            tx: self.tx,
-            rx: self.rx,
-            reserved: self.reserved,
-            codec: self.codec,
-            _guard: guard,
-        }
+    pub fn with_guard(mut self, guard: impl Any + Send + Sync) -> Self {
+        self._guard = Some(Box::new(guard));
+        self
     }
 }
 
-impl<T, R, C, G> fmt::Debug for ChannelDatagram<T, R, C, G> {
+impl<T, R> fmt::Debug for ChannelDatagram<T, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChannelDatagram")
             .field("reserved", &self.reserved)
@@ -134,7 +82,7 @@ impl<T, R, C, G> fmt::Debug for ChannelDatagram<T, R, C, G> {
     }
 }
 
-impl<T, R, C: Codec<T, R>, G> Stream for ChannelDatagram<T, R, C, G> {
+impl<T, R> Stream for ChannelDatagram<T, R> {
     type Item = UdpPacket;
 
     fn poll_next(
@@ -145,16 +93,14 @@ impl<T, R, C: Codec<T, R>, G> Stream for ChannelDatagram<T, R, C, G> {
             let Some(item) = ready!(self.rx.poll_recv(cx)) else {
                 return Poll::Ready(None);
             };
-            if let Some(packet) = self.codec.decode(item) {
+            if let Some(packet) = (self.decode)(item) {
                 return Poll::Ready(Some(packet));
             }
         }
     }
 }
 
-impl<T: Send + 'static, R, C: Codec<T, R>, G> Sink<UdpPacket>
-    for ChannelDatagram<T, R, C, G>
-{
+impl<T: Send + 'static, R> Sink<UdpPacket> for ChannelDatagram<T, R> {
     type Error = io::Error;
 
     fn poll_ready(
@@ -187,7 +133,7 @@ impl<T: Send + 'static, R, C: Codec<T, R>, G> Sink<UdpPacket>
             self.tx.close();
             return Err(broken_pipe());
         }
-        let item = match self.codec.encode(item) {
+        let item = match (self.encode)(item) {
             Ok(item) => item,
             Err(err) => {
                 self.tx.abort_send();

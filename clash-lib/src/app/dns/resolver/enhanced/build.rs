@@ -6,7 +6,7 @@ use crate::{
     dns::{
         Config, RuleDispatch, ThreadSafeDNSClient,
         config::PolicyMatcher,
-        fakeip::{FakeDns, FileStore, InMemStore, Pool, Storage},
+        fakeip::{FakeDns, FileStore, InMemStore, Pool, Store},
         filters::PendingMmdb,
         helper::make_clients,
     },
@@ -234,15 +234,13 @@ impl EnhancedResolver {
             fake_dns: match cfg.enhance_mode {
                 DNSMode::FakeIp => {
                     let build_pool = |net: ipnet::IpNet| {
-                        let cache = if cfg.store_fake_ip {
-                            Storage::File(FileStore::new(
+                        let cache: Box<dyn Store> = if cfg.store_fake_ip {
+                            Box::new(FileStore::new(
                                 store.clone(),
                                 net.network().is_ipv6(),
                             ))
                         } else {
-                            Storage::Memory(InMemStore::new(InMemStore::size_for(
-                                net,
-                            )))
+                            Box::new(InMemStore::new(InMemStore::size_for(net)))
                         };
                         Pool::new(net, cache).with_reserved(&cfg.tun_reserved_ips)
                     };

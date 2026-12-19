@@ -3,7 +3,7 @@ use std::{io, sync::Arc};
 use super::CachedEngine;
 use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
-use wind_core::udp::UdpStream;
+use wind_core::udp::{UdpPacket as WindPacket, UdpStream};
 
 use crate::{
     proxy::{datagram::ChannelDatagram, wind::udp_reply},
@@ -15,7 +15,7 @@ pub(super) fn new_datagram(
     sess: &Session,
     deadline: tokio::time::Instant,
     cancel: CancellationToken,
-) -> impl crate::proxy::ProxyDatagram + use<> {
+) -> ChannelDatagram<WindPacket, WindPacket> {
     let (tx, send_rx) = mpsc::channel(32);
     let (recv_tx, rx) = mpsc::channel(32);
     let task = AbortOnDropHandle::new(tokio::spawn(async move {

@@ -6,12 +6,12 @@ use std::{
 
 use crate::{
     app::remote_content_manager::providers::rule_provider::{
-        RuleProvider, RuleProviderImpl, ThreadSafeRuleProvider,
+        RuleProvider, ThreadSafeRuleProvider,
     },
     session::{Session, SocksAddr},
 };
 
-type WeakRuleProvider = Weak<RuleProviderImpl>;
+type WeakRuleProvider = Weak<dyn RuleProvider + Send + Sync>;
 
 /// Rule providers that `rule-set:` entries in the DNS config refer to. The
 /// router creates them after the resolver, so nothing matches until `bind`.

@@ -1,7 +1,7 @@
 //! Relays a connection between the client and its outbound.
 // copy of https://github.com/eycorsican/leaf/blob/a77a1e497ae034f3a2a89c8628d5e7ebb2af47f0/leaf/src/common/io.rs
 use super::Tracker;
-use crate::proxy::{AnyStream, ProxyStream};
+use crate::proxy::AnyStream;
 use std::time::Duration;
 use tokio::sync::oneshot::Receiver;
 
@@ -53,8 +53,8 @@ impl From<std::io::Error> for CopyBidirectionalError {
 
 /// Relays between the client `a` and the outbound `b`, counting into `tracker`,
 /// until both end or `closed` resolves.
-pub async fn copy_bidirectional<S: ProxyStream>(
-    mut a: S,
+pub async fn copy_bidirectional(
+    mut a: AnyStream,
     mut b: AnyStream,
     tracker: Tracker,
     closed: Receiver<()>,
@@ -122,7 +122,7 @@ mod tests {
             Tracker::new(Vec::new(), manager.clone(), Session::default(), None);
         let info = tracker.info().clone();
         let copy = tokio::spawn(copy_bidirectional(
-            a,
+            Box::new(a),
             Box::new(b),
             tracker,
             closed,
@@ -156,45 +156,6 @@ mod tests {
             }
         })
         .await?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn concrete_inbound_receives_reply_after_half_close() -> anyhow::Result<()>
-    {
-        let (mut client, inbound) = duplex(64);
-        let (outbound, mut server) = duplex(64);
-        let manager = StatisticsManager::new();
-        let (tracker, closed) =
-            Tracker::new(Vec::new(), manager, Session::default(), None);
-        let relay = copy_bidirectional(
-            inbound,
-            Box::new(outbound),
-            tracker,
-            closed,
-            4096,
-            Duration::from_secs(10),
-            Duration::from_secs(10),
-        );
-        let exchange = async {
-            client.write_all(b"request").await?;
-            client.shutdown().await?;
-            let mut buf = Vec::new();
-            server.read_to_end(&mut buf).await?;
-            assert_eq!(buf, b"request");
-            server.write_all(b"reply").await?;
-            server.shutdown().await?;
-            buf.clear();
-            client.read_to_end(&mut buf).await?;
-            assert_eq!(buf, b"reply");
-            anyhow::Ok(())
-        };
-        let (counts, done) = tokio::time::timeout(Duration::from_secs(3), async {
-            tokio::join!(relay, exchange)
-        })
-        .await?;
-        done?;
-        assert_eq!(counts?, (7, 5));
         Ok(())
     }
 
