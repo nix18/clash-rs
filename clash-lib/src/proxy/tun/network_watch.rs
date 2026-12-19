@@ -397,7 +397,6 @@ mod tests {
     #[tokio::test]
     async fn disabled_hijacking_still_resets_the_runtime_resolver()
     -> anyhow::Result<()> {
-        use crate::proxy::tun::runner::TunHost;
         use anyhow::Context;
         crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir()?;
