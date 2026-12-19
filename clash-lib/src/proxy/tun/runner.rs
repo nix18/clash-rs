@@ -19,6 +19,8 @@ pub(crate) struct TunRunner {
 
 impl TunRunner {
     pub(crate) fn new(cfg: TunOptions, host: ClashHost) -> Self {
+        #[cfg(test)]
+        reload_tests::built();
         Self {
             #[cfg(test)]
             host: host.clone(),
@@ -31,11 +33,17 @@ impl TunRunner {
     pub(crate) async fn start(&self) -> Result<(), Error> {
         #[cfg(test)]
         let _activation = self.activation.lock().await;
+        #[cfg(test)]
+        if let Some(result) = reload_tests::start(self) {
+            return result;
+        }
         self.inner.start().await.map_err(Error::from)
     }
 
     pub(crate) async fn stop(&self) {
         self.inner.stop().await;
+        #[cfg(test)]
+        reload_tests::stopped(self);
     }
 }
 
@@ -95,12 +103,7 @@ impl SuspendedTun<'_> {
         next.start().await
     }
 
-    pub(crate) async fn activation_failed(self, next: &TunRunner) {
-        next.stop().await;
-        self.restore().await;
-    }
-
-    async fn restore(self) {
+    pub(crate) async fn restore(self) {
         if let Err(e) = self.0.start().await {
             error!("failed to restore previous TUN: {e}");
         }
@@ -268,7 +271,7 @@ async fn external_fd_survives_runner_restart() -> anyhow::Result<()> {
     use anyhow::Context;
     use std::os::fd::IntoRawFd;
     crate::setup_default_crypto_provider();
-    let fd = oxi_tun::DeviceBuilder::new()
+    let fd = oxi_tun::test_support::DeviceBuilder::new()
         .name("reloadfd0")
         .build_sync()?
         .into_raw_fd();
@@ -279,35 +282,40 @@ async fn external_fd_survives_runner_restart() -> anyhow::Result<()> {
     };
     assert!(present()?);
     let cwd = tempfile::tempdir()?;
-    let make_runner = async || -> anyhow::Result<TunRunner> {
-        let cfg = crate::Config::Str(format!(
-            "tun: {{enable: true, device: 'fd://{fd}'}}"
-        ))
-        .try_parse()?;
-        Ok(
-            crate::create_components(cwd.path().into(), "cache.db", cfg, None)
-                .await?
-                .tun_runner,
-        )
+    let profile = || {
+        crate::Config::Str(format!("tun: {{enable: true, device: 'fd://{fd}'}}"))
+            .try_parse()
     };
-    let runner = make_runner().await?;
-    runner.start().await?;
-    runner.stop().await;
+    let old =
+        crate::create_components(cwd.path().into(), "cache.db", profile()?, None)
+            .await?;
+    old.tun_runner.start().await?;
+    old.tun_runner.stop().await;
     assert!(present()?, "runner dropped the external TUN before restart");
-    runner.start().await?;
-    let next = make_runner().await?;
-    let reload = TunReload::before_bootstrap(&runner, true).await;
-    let previous = reload.suspend().await;
-    previous.start_replacement(&next).await?;
-    let device = runner
+    old.tun_runner.start().await?;
+    let next = crate::prepare_reload(
+        &old,
+        cwd.path().into(),
+        "cache.db",
+        profile()?,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await?;
+    let device = old
+        .tun_runner
         .inner
         .external_device()
         .context("missing retained fd")?;
-    assert!(next.inner.external_device() == Some(device));
-    drop(runner);
+    assert!(next.tun_runner.inner.external_device() == Some(device));
+    old.stop_listeners().await;
+    drop(old);
     assert!(present()?);
-    next.stop().await;
+    next.tun_runner.stop().await;
+    next.stop_listeners().await;
     drop(next);
     assert!(!present()?);
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) mod reload_tests;

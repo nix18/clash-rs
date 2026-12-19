@@ -150,6 +150,25 @@ pub fn validate_device_id(device_id: &str) -> Result<(), Error> {
     DeviceSource::parse(device_id).map(drop)
 }
 
+// Each instance serializes opens. Keep its owner through stops, and share
+// the previous owner's handle only for the same configured descriptor.
+#[cfg(any(unix, test))]
+fn retain_external<'a, D: Clone>(
+    retained: &'a std::sync::OnceLock<D>,
+    previous: Option<(&D, u32)>,
+    fd: u32,
+    open: impl FnOnce(u32) -> Result<D, Error>,
+) -> Result<&'a D, Error> {
+    if let Some(device) = retained.get() {
+        return Ok(device);
+    }
+    let device = match previous {
+        Some((device, previous_fd)) if previous_fd == fd => device.clone(),
+        _ => open(fd)?,
+    };
+    Ok(retained.get_or_init(|| device))
+}
+
 /// Open (or create and set up) the TUN device configured in `cfg`.
 /// Run on the blocking pool, including any waits for interface changes.
 pub fn open_device<G>(
@@ -162,19 +181,13 @@ pub fn open_device<G>(
         #[cfg(unix)]
         DeviceSource::Fd(fd) => {
             use std::os::fd::AsRawFd;
-            if let Some(device) = retained_fd.get() {
-                return Ok(Opened::new(device.0.clone(), false, register));
-            }
-            let device =
-                match previous_fd.filter(|dev| dev.0.as_raw_fd() as u32 == fd) {
-                    Some(device) => device.clone(),
-                    None => ExternalDevice(Arc::new(open_fd(fd)?)),
-                };
-            Ok(Opened::new(
-                retained_fd.get_or_init(|| device).0.clone(),
-                false,
-                register,
-            ))
+            let device = retain_external(
+                retained_fd,
+                previous_fd.map(|device| (device, device.0.as_raw_fd() as u32)),
+                fd,
+                |fd| Ok(ExternalDevice(Arc::new(open_fd(fd)?))),
+            )?;
+            Ok(Opened::new(device.0.clone(), false, register))
         }
         #[cfg(not(unix))]
         DeviceSource::Fd(fd) => {
@@ -639,6 +652,36 @@ mod tests {
             #[cfg(target_os = "windows")]
             guid: None,
         })
+    }
+
+    #[test]
+    fn external_fd_is_owned_once_until_the_last_runner_drops() -> anyhow::Result<()>
+    {
+        use std::sync::{Arc, OnceLock};
+
+        let old = OnceLock::new();
+        let next = OnceLock::new();
+        let different = OnceLock::new();
+        let mut opened = Vec::new();
+        let mut open = |fd| {
+            opened.push(fd);
+            Ok(Arc::new(fd))
+        };
+        let first = super::retain_external(&old, None, 7, &mut open)?;
+        let owner = Arc::downgrade(first);
+        let previous = Some((first, **first));
+        let shared = super::retain_external(&next, previous, 7, &mut open)?;
+        assert!(Arc::ptr_eq(first, shared));
+        let restarted = super::retain_external(&next, None, 7, &mut open)?;
+        assert!(Arc::ptr_eq(first, restarted));
+        let other = super::retain_external(&different, previous, 8, &mut open)?;
+        assert!(!Arc::ptr_eq(first, other));
+        assert_eq!(opened, [7, 8]);
+        drop(old);
+        assert!(owner.upgrade().is_some());
+        drop(next);
+        assert!(owner.upgrade().is_none());
+        Ok(())
     }
 
     #[test]
