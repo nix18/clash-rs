@@ -303,9 +303,10 @@ impl<B: Bindings> NetworkWatcher<B> {
             }
         }
     }
+}
 
-    /// Completes once the outbound interface was replaced.
-    pub(crate) async fn rebound(&mut self) {
+impl<B: Bindings> oxi_tun::NetworkChanges for NetworkWatcher<B> {
+    async fn rebound(&mut self) {
         match &mut self.watching {
             Some((source, watch)) => {
                 follow(watch, source, sys::EventSource::open).await

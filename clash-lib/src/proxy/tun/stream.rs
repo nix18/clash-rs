@@ -9,7 +9,7 @@ use crate::{
 };
 
 pub(crate) async fn handle_inbound_stream(
-    stream: watfaq_netstack::TcpStream,
+    stream: oxi_tun::TcpStream,
     dispatcher: Arc<Dispatcher>,
     resolver: Resolver,
     interface: Option<OutboundInterface>,
@@ -32,8 +32,6 @@ pub(crate) async fn handle_inbound_stream(
 
     debug!("new tun TCP session assigned: {}", sess);
     dispatcher
-        .dispatch_stream_with::<watfaq_netstack::TcpStream>(
-            sess, stream, None, &resolver,
-        )
+        .dispatch_stream_with::<oxi_tun::TcpStream>(sess, stream, None, &resolver)
         .await;
 }

@@ -26,7 +26,6 @@ tproxy = [
 ]
 tun = [
     "dep:oxi-tun",
-    "dep:watfaq-netstack",
     "dep:smoltcp",
 ]
 redir = []
@@ -134,7 +133,6 @@ rust-embed = { version = "8", optional = true }
 
 # TUN
 oxi-tun = { path = "../oxi-tun", optional = true }
-watfaq-netstack = { path = "../clash-netstack", optional = true }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
 
 # WireGuard
