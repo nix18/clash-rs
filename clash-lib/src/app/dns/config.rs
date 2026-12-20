@@ -463,10 +463,9 @@ fn parse_host_domain(raw: &str) -> Option<String> {
         return None;
     }
     let labels: Vec<&str> = normalized.split('.').collect();
-    if labels.len() < 2
-        || labels
-            .last()
-            .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+    if labels
+        .last()
+        .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
     {
         return None;
     }
@@ -1092,9 +1091,11 @@ mod tests {
     #[test]
     fn hosts_accept_domain_mapping_and_reject_invalid_values() {
         let dns = parse_dns(
-            "hosts:\n  alias.example.com: Target.Relay.Example.\n  bad-ip.test: \
-             999.999.999.999\n  num-tld.test: foo.123\n  wild.test: \
-             '*.target.example'",
+            "hosts:\n  alias.example.com: Target.Relay.Example.\n  multi.test: \
+             [first.example, second.example]\n  mixed.test: [192.0.2.1, \
+             target.example]\n  bad-ip.test: 999.999.999.999\n  num-tld.test: \
+             foo.123\n  empty-lbl.test: a..b.example\n  bad-dash.test: \
+             -bad.example\n  wild.test: '*.target.example'",
         )
         .unwrap();
         let hosts = dns.hosts.unwrap();
@@ -1102,8 +1103,18 @@ mod tests {
             hosts.search("alias.example.com").unwrap().get_data(),
             Some(&HostValue::Domain("target.relay.example".to_owned()))
         );
+        assert_eq!(
+            hosts.search("multi.test").unwrap().get_data(),
+            Some(&HostValue::Domain("first.example".to_owned()))
+        );
+        assert_eq!(
+            hosts.search("mixed.test").unwrap().get_data(),
+            Some(&HostValue::Ips(vec!["192.0.2.1".parse().unwrap()]))
+        );
         assert!(hosts.search("bad-ip.test").is_none());
         assert!(hosts.search("num-tld.test").is_none());
+        assert!(hosts.search("empty-lbl.test").is_none());
+        assert!(hosts.search("bad-dash.test").is_none());
         assert!(hosts.search("wild.test").is_none());
     }
 

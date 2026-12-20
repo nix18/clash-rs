@@ -218,6 +218,14 @@ impl EnhancedResolver {
 
     #[instrument(skip_all, level = "trace")]
     async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message> {
+        self.exchange_with_hosts(message, true).await
+    }
+
+    async fn exchange_with_hosts(
+        &self,
+        message: &op::Message,
+        use_cache: bool,
+    ) -> anyhow::Result<op::Message> {
         let q = message
             .queries
             .first()
@@ -231,13 +239,15 @@ impl EnhancedResolver {
             let target_fqdn = rr::Name::from_str_relaxed(&target)
                 .map_err(|_| anyhow!("invalid hosts target domain: {target}"))?
                 .append_domain(&rr::Name::root())?;
-            let mut target_query = q.clone();
-            target_query.set_name(target_fqdn.clone());
-            let mut target_msg = op::Message::query();
-            target_msg.add_query(target_query);
-            target_msg.metadata.recursion_desired =
-                message.metadata.recursion_desired;
-            let upstream = self.exchange_inner(&target_msg).await?;
+            let mut target_msg = message.clone();
+            if let Some(target_query) = target_msg.queries.first_mut() {
+                target_query.set_name(target_fqdn.clone());
+            }
+            let upstream = if use_cache {
+                self.exchange_inner(&target_msg).await?
+            } else {
+                self.exchange_no_cache(&target_msg, None).await?
+            };
             let mut reply = build_dns_response_message(message, true);
             reply.metadata.response_code = upstream.metadata.response_code;
             reply.metadata.truncation = upstream.metadata.truncation;
@@ -255,7 +265,11 @@ impl EnhancedResolver {
             return Ok(reply);
         }
 
-        self.exchange_inner(message).await
+        if use_cache {
+            self.exchange_inner(message).await
+        } else {
+            self.exchange_no_cache(message, None).await
+        }
     }
 
     async fn exchange_inner(
@@ -530,6 +544,15 @@ impl EnhancedResolver {
             lru.write().await.insert(ip, domain);
         }
     }
+
+    async fn evict_reverse_lookup(&self, ips: &[net::IpAddr]) {
+        if let Some(lru) = &self.reverse_lookup_cache {
+            let mut guard = lru.write().await;
+            for ip in ips {
+                guard.remove(ip);
+            }
+        }
+    }
 }
 
 impl EnhancedResolver {
@@ -680,8 +703,7 @@ impl ClashResolver for EnhancedResolver {
         &self,
         message: &op::Message,
     ) -> anyhow::Result<op::Message> {
-        anyhow::ensure!(!message.queries.is_empty(), "invalid query");
-        self.exchange_no_cache(message, None).await
+        self.exchange_with_hosts(message, false).await
     }
 
     #[instrument(skip(self), level = "trace")]
@@ -696,9 +718,13 @@ impl ClashResolver for EnhancedResolver {
             .trim_end_matches('.')
             .to_owned();
         let ip_list = EnhancedResolver::ip_list_of_message(&rv);
-        if !ip_list.is_empty() && self.resolve_hosts_target(&hostname).is_none() {
-            for ip in ip_list {
-                self.save_reverse_lookup(ip, hostname.clone()).await;
+        if !ip_list.is_empty() {
+            if self.resolve_hosts_target(&hostname).is_some() {
+                self.evict_reverse_lookup(&ip_list).await;
+            } else {
+                for ip in ip_list {
+                    self.save_reverse_lookup(ip, hostname.clone()).await;
+                }
             }
         }
         Ok(rv)
@@ -762,20 +788,40 @@ impl ClashResolver for EnhancedResolver {
     async fn local_response(&self, request: &op::Message) -> Option<op::Message> {
         let query = request.queries.first()?;
         let kind = query.query_type();
+        let fqdn = query.name().to_ascii();
+        let host = fqdn.trim_end_matches('.');
+        if matches!(kind, rr::RecordType::HTTPS | rr::RecordType::SVCB) {
+            let mut service_host = host;
+            while service_host.starts_with('_')
+                && let Some((_, parent)) = service_host.split_once('.')
+            {
+                service_host = parent;
+            }
+            if self.resolve_hosts_target(service_host).is_some() {
+                return Some(build_dns_response_message(request, true));
+            }
+            return None;
+        }
         if !matches!(kind, rr::RecordType::A | rr::RecordType::AAAA) {
             return None;
         }
-        let fqdn = query.name().to_ascii();
-        let host = fqdn.trim_end_matches('.');
         let wants_v4 = kind == rr::RecordType::A;
         let data = match self.resolve_hosts_target(host) {
             // Not saved for the reverse lookup: the dispatcher would dial the
             // name, which a remote proxy resolves without `hosts`.
             Some(ResolvedHost::Ips(ips)) if wants_v4 => {
-                pick_v4(ips).map(rr::RData::from)
+                let picked = pick_v4(ips);
+                if let Some(ip) = picked {
+                    self.evict_reverse_lookup(&[net::IpAddr::V4(ip)]).await;
+                }
+                picked.map(rr::RData::from)
             }
             Some(ResolvedHost::Ips(ips)) if self.ipv6() => {
-                pick_v6(ips).map(rr::RData::from)
+                let picked = pick_v6(ips);
+                if let Some(ip) = picked {
+                    self.evict_reverse_lookup(&[net::IpAddr::V6(ip)]).await;
+                }
+                picked.map(rr::RData::from)
             }
             Some(ResolvedHost::Ips(_)) => None,
             // Domain-to-domain `hosts` mappings resolve via upstream DNS in
