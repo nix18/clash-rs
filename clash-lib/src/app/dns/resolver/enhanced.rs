@@ -825,7 +825,8 @@ impl ClashResolver for EnhancedResolver {
             }
             Some(ResolvedHost::Ips(_)) => None,
             // Domain-to-domain `hosts` mappings resolve via upstream DNS in
-            // `exchange()`, bypassing fake-IP.
+            // `exchange()`, bypassing fake-IP (while still honoring `ipv6`).
+            Some(ResolvedHost::Domain(_)) if !wants_v4 && !self.ipv6() => None,
             Some(ResolvedHost::Domain(_)) => return None,
             None => {
                 let pool = self.fake_dns_for(host)?;

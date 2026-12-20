@@ -1327,6 +1327,19 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
     }
     assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_https);
 
+    // Mapped AAAA queries return empty NOERROR when IPv6 is disabled.
+    resolver.set_ipv6(false);
+    let calls_before_v6_off = upstream.calls.load(Ordering::SeqCst);
+    let aaaa_off = exchange_with_resolver(
+        &resolver,
+        &query("proxy.example.com.", rr::RecordType::AAAA),
+    )
+    .await?;
+    assert_eq!(aaaa_off.metadata.response_code, op::ResponseCode::NoError);
+    assert!(aaaa_off.answers.is_empty());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_v6_off);
+    resolver.set_ipv6(true);
+
     // Upstream SERVFAIL omits synthetic CNAME.
     let fail = exchange_with_resolver(
         &resolver,
