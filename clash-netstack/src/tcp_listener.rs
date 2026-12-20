@@ -18,8 +18,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const DEFAULT_TCP_SEND_BUFFER_SIZE: u32 = 256 * 1024; // 256 KiB
-const DEFAULT_TCP_RECV_BUFFER_SIZE: u32 = 256 * 1024; // 256 KiB
+const DEFAULT_TCP_BUFFER_SIZE: usize = 256 * 1024; // 256 KiB
 const MIN_TCP_BUFFER_SIZE: usize = 16 * 1024; // 16 KiB
 const MAX_TCP_BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
 
@@ -34,9 +33,10 @@ fn tcp_buffer_size() -> usize {
     static SIZE: OnceLock<usize> = OnceLock::new();
     *SIZE.get_or_init(|| {
         let env = std::env::var("CLASH_RS_NETSTACK_TCP_BUFFER_BYTES").ok();
-        parse_tcp_buffer_size(env.as_deref(), DEFAULT_TCP_RECV_BUFFER_SIZE as usize)
+        parse_tcp_buffer_size(env.as_deref(), DEFAULT_TCP_BUFFER_SIZE)
     })
 }
+
 /// How long a new socket may wait in Listen for its SYN to be processed.
 const LISTEN_GRACE: Duration = Duration::from_secs(10);
 /// How often the stack still polls while waiting for room in a full
@@ -815,7 +815,7 @@ mod tests {
 
     #[test]
     fn parse_tcp_buffer_size_clamps_and_defaults() {
-        let def = DEFAULT_TCP_SEND_BUFFER_SIZE as usize;
+        let def = DEFAULT_TCP_BUFFER_SIZE;
         assert_eq!(parse_tcp_buffer_size(None, def), def);
         assert_eq!(parse_tcp_buffer_size(Some(""), def), def);
         assert_eq!(parse_tcp_buffer_size(Some("0"), def), def);
