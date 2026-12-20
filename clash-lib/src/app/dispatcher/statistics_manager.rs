@@ -554,6 +554,12 @@ impl Manager {
     }
 
     pub fn memory_usage(&self) -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(footprint) = macos_phys_footprint() {
+                return footprint;
+            }
+        }
         memory_stats().map(|x| x.physical_mem).unwrap_or(0)
     }
 
@@ -598,6 +604,7 @@ impl Manager {
         // Traffic blip still updates every 1s.
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
         let mut mem_check_counter: u32 = 0;
+        let mut trim_counter: u32 = 0;
         loop {
             ticker.tick().await;
             let Some(manager) = manager.upgrade() else {
@@ -617,6 +624,15 @@ impl Manager {
             if mem_check_counter >= 5 {
                 mem_check_counter = 0;
                 manager.check_memory_pressure().await;
+            }
+
+            // Periodically return freed allocator magazine pages to the OS on
+            // macOS so `phys_footprint` does not stay inflated after traffic
+            // bursts.
+            trim_counter += 1;
+            if trim_counter >= 30 {
+                trim_counter = 0;
+                release_allocator_memory();
             }
         }
     }
@@ -686,6 +702,7 @@ impl Manager {
                     r.clear_cache().await;
                 }
             }
+            release_allocator_memory();
         }
 
         // --- Existing-connection closure (Hard mode only, at configurable
@@ -808,6 +825,44 @@ impl Manager {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Returns the current process `ri_phys_footprint` on macOS, matching Activity
+/// Monitor's Memory column (including compressed anonymous pages).
+#[cfg(target_os = "macos")]
+fn macos_phys_footprint() -> Option<usize> {
+    // SAFETY: `rusage_info_v2` matches `RUSAGE_INFO_V2` in macOS libproc, and
+    // `libc::getpid()` always identifies the current process.
+    unsafe {
+        let mut info: libc::rusage_info_v2 = std::mem::zeroed();
+        let rc = libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
+        );
+        if rc == 0 && info.ri_phys_footprint > 0 {
+            return usize::try_from(info.ri_phys_footprint).ok();
+        }
+    }
+    None
+}
+
+/// Prompts the system allocator to return idle freed pages to the OS.
+fn release_allocator_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(
+                zone: *mut libc::c_void,
+                goal: libc::size_t,
+            ) -> libc::size_t;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all default
+        // malloc zones; goal = 0 releases as much free memory as possible.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
     }
 }
@@ -955,5 +1010,16 @@ mod tests {
             u.download, 280,
             "download should be sum of both connections"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_phys_footprint_is_nonzero_and_trim_is_safe() {
+        let footprint = macos_phys_footprint();
+        assert!(
+            footprint.is_some_and(|v| v > 0),
+            "expected non-zero macOS phys_footprint, got {footprint:?}"
+        );
+        release_allocator_memory();
     }
 }
