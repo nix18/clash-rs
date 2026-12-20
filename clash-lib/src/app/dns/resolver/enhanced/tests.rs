@@ -1131,6 +1131,7 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
         expected_qname: &'static str,
         answer_ip: Ipv4Addr,
         calls: AtomicUsize,
+        saw_edns_and_cd: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -1143,6 +1144,9 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
             self.calls.fetch_add(1, Ordering::SeqCst);
             let q = msg.queries.first().unwrap();
             let got = q.name().to_ascii();
+            if msg.edns.is_some() && msg.metadata.checking_disabled {
+                self.saw_edns_and_cd.store(true, Ordering::SeqCst);
+            }
             let mut reply = build_dns_response_message(msg, true);
             if got.eq_ignore_ascii_case("fail.target.example.") {
                 reply.metadata.response_code = op::ResponseCode::ServFail;
@@ -1156,6 +1160,19 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
                     rr::RData::NS(rr::rdata::NS(
                         rr::Name::from_ascii("ns1.target.example.").unwrap(),
                     )),
+                ));
+                return Ok(reply);
+            }
+            if q.query_type() == rr::RecordType::AAAA {
+                let ip6 = if got.eq_ignore_ascii_case(self.expected_qname) {
+                    "2001:db8::14".parse().unwrap()
+                } else {
+                    "2001:db8::99".parse().unwrap()
+                };
+                reply.add_answer(rr::Record::from_rdata(
+                    q.name().clone(),
+                    60,
+                    rr::RData::AAAA(rr::rdata::AAAA(ip6)),
                 ));
                 return Ok(reply);
             }
@@ -1177,6 +1194,7 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
         expected_qname: "relay.target.example.",
         answer_ip: Ipv4Addr::new(14, 23, 28, 67),
         calls: AtomicUsize::new(0),
+        saw_edns_and_cd: std::sync::atomic::AtomicBool::new(false),
     });
 
     let mut hosts = crate::common::trie::StringTrie::new();
@@ -1203,6 +1221,10 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
         ))])),
     );
     hosts.insert(
+        "self.example.com",
+        Arc::new(HostValue::Domain("self.example.com".to_owned())),
+    );
+    hosts.insert(
         "loop-a.example.com",
         Arc::new(HostValue::Domain("loop-b.example.com".to_owned())),
     );
@@ -1222,6 +1244,7 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
     );
 
     let mut resolver = EnhancedResolver::with_main(vec![upstream.clone()]);
+    resolver.set_ipv6(true);
     resolver.hosts = Some(Arc::new(hosts));
     resolver.reverse_lookup_cache = Some(Arc::new(tokio::sync::RwLock::new(
         lru_time_cache::LruCache::with_capacity(16),
@@ -1233,6 +1256,10 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
         resolver.resolve_v4("proxy.example.com", false).await?,
         Some(Ipv4Addr::new(14, 23, 28, 67))
     );
+    assert_eq!(
+        resolver.resolve_v6("proxy.example.com", false).await?,
+        Some("2001:db8::14".parse()?)
+    );
     // Domain -> domain -> static IP resolves without hitting upstream.
     let calls_before_chain = upstream.calls.load(Ordering::SeqCst);
     assert_eq!(
@@ -1241,12 +1268,27 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
     );
     assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_chain);
 
-    // DNS server exchange returns CNAME + A and skips reverse lookup cache.
-    let ans = exchange_with_resolver(
+    // Populate a stale reverse-lookup entry for the relay IP first.
+    let _ = exchange_with_resolver(
         &resolver,
-        &query("proxy.example.com.", rr::RecordType::A),
+        &query("relay.target.example.", rr::RecordType::A),
     )
     .await?;
+    assert_eq!(
+        resolver
+            .cached_for(net::IpAddr::V4(Ipv4Addr::new(14, 23, 28, 67)))
+            .await
+            .as_deref(),
+        Some("relay.target.example")
+    );
+
+    // DNS exchange preserves EDNS/CD, returns CNAME + A, and evicts stale
+    // reverse lookup entries.
+    let mut edns_req = query("proxy.example.com.", rr::RecordType::A);
+    edns_req.metadata.checking_disabled = true;
+    edns_req.set_edns(op::Edns::new());
+    let ans = exchange_with_resolver(&resolver, &edns_req).await?;
+    assert!(upstream.saw_edns_and_cd.load(Ordering::SeqCst));
     assert!(matches!(ans.answers[0].data, rr::RData::CNAME(_)));
     assert_eq!(
         EnhancedResolver::ip_list_of_message(&ans),
@@ -1258,6 +1300,32 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
             .await,
         None
     );
+
+    // Uncached exchange also honors hosts domain mappings.
+    let uncached = resolver
+        .exchange_uncached(&query("proxy.example.com.", rr::RecordType::A))
+        .await?;
+    assert!(matches!(uncached.answers[0].data, rr::RData::CNAME(_)));
+    assert_eq!(
+        EnhancedResolver::ip_list_of_message(&uncached),
+        vec![net::IpAddr::V4(Ipv4Addr::new(14, 23, 28, 67))]
+    );
+
+    // HTTPS/SVCB queries for hosts aliases are suppressed without hitting
+    // upstream so service-record hints cannot bypass the override.
+    let calls_before_https = upstream.calls.load(Ordering::SeqCst);
+    for qname in [
+        "proxy.example.com.",
+        "_443._https.proxy.example.com.",
+        "hop1.example.com.",
+    ] {
+        let resp =
+            exchange_with_resolver(&resolver, &query(qname, rr::RecordType::HTTPS))
+                .await?;
+        assert_eq!(resp.metadata.response_code, op::ResponseCode::NoError);
+        assert!(resp.answers.is_empty());
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_https);
 
     // Upstream SERVFAIL omits synthetic CNAME.
     let fail = exchange_with_resolver(
@@ -1278,7 +1346,11 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
     assert!(matches!(nx.answers[0].data, rr::RData::CNAME(_)));
     assert_eq!(nx.authorities.len(), 1);
 
-    // Cycle and excessive hop depth fall back to normal lookup.
+    // Self-cycle, multi-hop cycle, and excessive depth fall back cleanly.
+    assert_eq!(
+        resolver.resolve_v4("self.example.com", false).await?,
+        Some(Ipv4Addr::new(198, 51, 100, 99))
+    );
     assert_eq!(
         resolver.resolve_v4("loop-a.example.com", false).await?,
         Some(Ipv4Addr::new(198, 51, 100, 99))
