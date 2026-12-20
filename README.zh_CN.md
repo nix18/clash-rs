@@ -24,6 +24,8 @@
 
 - **忽略值为 `0` 的顶层入站端口**（[上游 PR #1908](https://github.com/oxi-proxy/clash-rs/pull/1908)）：将 `port: 0`、`socks-port: 0`、`redir-port: 0`、`tproxy-port: 0` 与 `mixed-port: 0` 视为禁用端口，而不是绑定随机临时端口，与 Mihomo / Clash 配置语义保持一致。
 - **支持非标准路径与查询参数的 DoH 地址**（[上游 PR #1909](https://github.com/oxi-proxy/clash-rs/pull/1909)）：完整保留配置中的自定义 DoH 路径与查询串（如 `https://dns.example.com/custom-token` 或 `/dns-query?k=v`）并在 HTTP/2 `:path` 中发送；未指定路径时默认使用 `/dns-query`，日志输出隐藏路径以避免令牌泄漏。
+- **支持 `hosts:` 域名到域名（CNAME）映射**（[上游 PR #1910](https://github.com/oxi-proxy/clash-rs/pull/1910)）：兼容 Mihomo 的 `hosts` 域名改写（含循环检测与最大跳转深度限制），避免中转/专线节点域名被忽略而回落公网兜底 IP。
+- **macOS 内存口径对齐与内存占用优化**（[上游 PR #1911](https://github.com/oxi-proxy/clash-rs/pull/1911)）：macOS 上 `/memory` 改为读取 `ri_phys_footprint`（与活动监视器一致），每 30 秒通过 `malloc_zone_pressure_relief` 归还空闲堆页，跨出站复用单一 `GLOBAL_PKI_VERIFIER`，并支持通过 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES` 调节 TUN 每连接 TCP 缓冲区大小。
 
 ### 版本号与产物下载
 

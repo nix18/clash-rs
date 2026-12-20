@@ -24,6 +24,8 @@ This fork ([nix18/clash-rs](https://github.com/nix18/clash-rs)) tracks upstream 
 
 - **Skip top-level ports set to `0`** ([upstream PR #1908](https://github.com/oxi-proxy/clash-rs/pull/1908)): treats `port: 0`, `socks-port: 0`, `redir-port: 0`, `tproxy-port: 0`, and `mixed-port: 0` as disabled instead of binding random ephemeral ports, matching Mihomo / Clash configuration semantics.
 - **Custom DoH URL paths & query parameters** ([upstream PR #1909](https://github.com/oxi-proxy/clash-rs/pull/1909)): preserves non-standard DoH paths (such as `https://dns.example.com/custom-token` or `/dns-query?k=v`) on the HTTP/2 `:path` pseudo-header while keeping `/dns-query` as the default and omitting the path from log display output.
+- **Domain-to-domain (`CNAME`) mappings in `hosts:`** ([upstream PR #1910](https://github.com/oxi-proxy/clash-rs/pull/1910)): supports Mihomo-compatible `alias: target.domain` entries in `hosts:` with cycle detection and max-depth protection, so relay/CDN host rewrites resolve properly instead of falling back to public IPs.
+- **macOS memory accounting & footprint reduction** ([upstream PR #1911](https://github.com/oxi-proxy/clash-rs/pull/1911)): reports macOS `ri_phys_footprint` in `/memory` (matching Activity Monitor), periodically trims idle macOS `libmalloc` zones via `malloc_zone_pressure_relief`, shares a single `GLOBAL_PKI_VERIFIER` across outbounds, and supports tuning netstack TUN TCP buffer sizes via `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES`.
 
 ### Release Versioning & Downloads
 
