@@ -21,8 +21,24 @@ fn main() {
         .filter_map(|var| std::env::var(var).ok())
         .find(|sha| !sha.is_empty());
 
-    let version = if let Some(ref git_ref_val) = git_ref
-        && git_ref_val == "refs/heads/master"
+    let tag_version = git_ref
+        .as_deref()
+        .and_then(|r| r.strip_prefix("refs/tags/v"))
+        .filter(|v| {
+            !v.is_empty()
+                && !v.contains("..")
+                && v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+        });
+
+    let version = if let Some(tag_ver) = tag_version {
+        tag_ver.to_owned()
+    } else if let Some(ref git_ref_val) = git_ref
+        && matches!(
+            git_ref_val.as_str(),
+            "refs/heads/master" | "refs/heads/clash-macaron"
+        )
         && let Some(ref sha) = git_sha
     {
         let short_sha = sha.get(..7).unwrap_or(sha);

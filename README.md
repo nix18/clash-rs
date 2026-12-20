@@ -10,12 +10,26 @@
 
 A high-performance, rule-based network proxy core written in Rust.
 
-[![CI](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/oxi-proxy/clash-rs/graph/badge.svg)](https://codecov.io/gh/oxi-proxy/clash-rs)
+[![CI](https://github.com/nix18/clash-rs/actions/workflows/ci.yml/badge.svg?branch=clash-macaron)](https://github.com/nix18/clash-rs/actions/workflows/ci.yml)
 
 English | [简体中文](README.zh_CN.md)
 
 </div>
+
+## Clash Macaron Fork Notes
+
+This fork ([nix18/clash-rs](https://github.com/nix18/clash-rs)) tracks upstream [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) on its default branch `clash-macaron` and publishes desktop release builds for [Clash Macaron](https://github.com/nix18/clash-macaron).
+
+### Included Patches (Submitted Upstream)
+
+- **Skip top-level ports set to `0`** ([upstream PR #1908](https://github.com/oxi-proxy/clash-rs/pull/1908)): treats `port: 0`, `socks-port: 0`, `redir-port: 0`, `tproxy-port: 0`, and `mixed-port: 0` as disabled instead of binding random ephemeral ports, matching Mihomo / Clash configuration semantics.
+- **Custom DoH URL paths & query parameters** ([upstream PR #1909](https://github.com/oxi-proxy/clash-rs/pull/1909)): preserves non-standard DoH paths (such as `https://dns.example.com/custom-token` or `/dns-query?k=v`) on the HTTP/2 `:path` pseudo-header while keeping `/dns-query` as the default and omitting the path from log display output.
+
+### Release Versioning & Downloads
+
+- **Versioning**: fork releases append a 4th revision segment to the upstream version (for example `v0.13.0.1`, `v0.13.0.2`), matching both `clash-rs -v` / `GET /version` and `version.txt`.
+- **Prebuilt Desktop Binaries**: [nix18/clash-rs Releases](https://github.com/nix18/clash-rs/releases) (macOS `x86_64`/`aarch64`, Windows `x86_64`/`i686`/`aarch64`, Linux GNU `x86_64`/`aarch64`, with `version.txt` and `SHA256SUMS`).
+- **Upstream Releases**: [oxi-proxy/clash-rs Releases](https://github.com/oxi-proxy/clash-rs/releases). Clash Macaron uses this fork by default and lets you switch back to official upstream releases in Settings.
 
 ## 📚 Documentation
 
@@ -45,7 +59,9 @@ mcp:
 
 ## 📦 Downloads & Clients
 
-- **Prebuilt Binaries**: [GitHub Releases](https://github.com/oxi-proxy/clash-rs/releases)
+- **Fork Prebuilt Binaries**: [nix18/clash-rs Releases](https://github.com/nix18/clash-rs/releases)
+- **Upstream Prebuilt Binaries**: [oxi-proxy/clash-rs Releases](https://github.com/oxi-proxy/clash-rs/releases)
+- **Desktop Client (Default Core Source)**: [Clash Macaron](https://github.com/nix18/clash-macaron)
 - **Container Images**: [ghcr.io/oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs/pkgs/container/clash-rs)
   - Published `amd64` and `arm64` images run the glibc build on distroless Debian 13. Mount your configuration at `/root/.config/clash/`. To inspect YAML, run the bundled `yq` directly with `--entrypoint /usr/bin/yq`.
 - **Android**: [clash-android](https://github.com/rust-proxy/clash-android)

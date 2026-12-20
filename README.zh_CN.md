@@ -10,12 +10,26 @@
 
 使用 Rust 编写的高性能、基于规则的网络代理核心。
 
-[![CI](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/oxi-proxy/clash-rs/actions/workflows/ci.yml)
-[![codecov](https://codecov.io/gh/oxi-proxy/clash-rs/graph/badge.svg)](https://codecov.io/gh/oxi-proxy/clash-rs)
+[![CI](https://github.com/nix18/clash-rs/actions/workflows/ci.yml/badge.svg?branch=clash-macaron)](https://github.com/nix18/clash-rs/actions/workflows/ci.yml)
 
 [English](README.md) | 简体中文
 
 </div>
+
+## Clash Macaron 衍生分支说明
+
+本仓库（[nix18/clash-rs](https://github.com/nix18/clash-rs)）默认分支 `clash-macaron` 基于上游 [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) 维护，为 [Clash Macaron](https://github.com/nix18/clash-macaron) 提供预编译桌面端内核产物。
+
+### 包含的补丁（均已向上游提交 PR）
+
+- **忽略值为 `0` 的顶层入站端口**（[上游 PR #1908](https://github.com/oxi-proxy/clash-rs/pull/1908)）：将 `port: 0`、`socks-port: 0`、`redir-port: 0`、`tproxy-port: 0` 与 `mixed-port: 0` 视为禁用端口，而不是绑定随机临时端口，与 Mihomo / Clash 配置语义保持一致。
+- **支持非标准路径与查询参数的 DoH 地址**（[上游 PR #1909](https://github.com/oxi-proxy/clash-rs/pull/1909)）：完整保留配置中的自定义 DoH 路径与查询串（如 `https://dns.example.com/custom-token` 或 `/dns-query?k=v`）并在 HTTP/2 `:path` 中发送；未指定路径时默认使用 `/dns-query`，日志输出隐藏路径以避免令牌泄漏。
+
+### 版本号与产物下载
+
+- **版本规则**：在上游版本后追加第 4 段修订号（如 `v0.13.0.1`、`v0.13.0.2`），`clash-rs -v`、`GET /version` 与 `version.txt` 保持一致。
+- **桌面端预编译产物**：[nix18/clash-rs Releases](https://github.com/nix18/clash-rs/releases)（覆盖 macOS `x86_64`/`aarch64`、Windows `x86_64`/`i686`/`aarch64`、Linux GNU `x86_64`/`aarch64`，附带 `version.txt` 与 `SHA256SUMS`）。
+- **官方上游发布**：[oxi-proxy/clash-rs Releases](https://github.com/oxi-proxy/clash-rs/releases)。Clash Macaron 默认拉取本仓库构建产物，也可在设置中随时切换回官方上游发布源。
 
 ## 📚 文档
 
@@ -45,7 +59,9 @@ mcp:
 
 ## 📦 下载与客户端
 
-- **预编译二进制**：[GitHub Releases](https://github.com/oxi-proxy/clash-rs/releases)
+- **本仓库预编译二进制**：[nix18/clash-rs Releases](https://github.com/nix18/clash-rs/releases)
+- **官方上游预编译二进制**：[oxi-proxy/clash-rs Releases](https://github.com/oxi-proxy/clash-rs/releases)
+- **桌面端客户端（默认集成）**：[Clash Macaron](https://github.com/nix18/clash-macaron)
 - **容器镜像**：[ghcr.io/oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs/pkgs/container/clash-rs)
   - 发布的 `amd64` 与 `arm64` 镜像基于 distroless Debian 13 运行 glibc 构建版本。请将配置文件挂载到 `/root/.config/clash/`。如需在容器内检查 YAML，可通过 `--entrypoint /usr/bin/yq` 直接调用内置的 `yq`。
 - **Android**：[clash-android](https://github.com/rust-proxy/clash-android)
