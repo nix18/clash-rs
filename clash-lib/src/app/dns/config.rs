@@ -425,8 +425,8 @@ impl Config {
             if !ips.is_empty() {
                 if let Some(domain) = target_domain {
                     warn!(
-                        "ignoring hosts domain target {host}: {domain} because \
-                         IP addresses are also configured"
+                        "ignoring hosts domain target {host}: {domain} because IP \
+                         addresses are also configured"
                     );
                 }
                 tree.insert(&normalize_domain(host), Arc::new(HostValue::Ips(ips)));
