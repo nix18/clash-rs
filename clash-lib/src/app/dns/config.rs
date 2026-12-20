@@ -454,8 +454,8 @@ fn parse_host_domain(raw: &str) -> Option<String> {
     let labels: Vec<&str> = normalized.split('.').collect();
     if labels.len() < 2
         || labels
-            .iter()
-            .all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
+            .last()
+            .is_some_and(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()))
     {
         return None;
     }
@@ -1082,7 +1082,8 @@ mod tests {
     fn hosts_accept_domain_mapping_and_reject_invalid_values() {
         let dns = parse_dns(
             "hosts:\n  alias.example.com: Target.Relay.Example.\n  bad-ip.test: \
-             999.999.999.999\n  wild.test: '*.target.example'",
+             999.999.999.999\n  num-tld.test: foo.123\n  wild.test: \
+             '*.target.example'",
         )
         .unwrap();
         let hosts = dns.hosts.unwrap();
@@ -1091,6 +1092,7 @@ mod tests {
             Some(&HostValue::Domain("target.relay.example".to_owned()))
         );
         assert!(hosts.search("bad-ip.test").is_none());
+        assert!(hosts.search("num-tld.test").is_none());
         assert!(hosts.search("wild.test").is_none());
     }
 

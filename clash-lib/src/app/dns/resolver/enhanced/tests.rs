@@ -1143,12 +1143,27 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
             self.calls.fetch_add(1, Ordering::SeqCst);
             let q = msg.queries.first().unwrap();
             let got = q.name().to_ascii();
+            let mut reply = build_dns_response_message(msg, true);
+            if got.eq_ignore_ascii_case("fail.target.example.") {
+                reply.metadata.response_code = op::ResponseCode::ServFail;
+                return Ok(reply);
+            }
+            if got.eq_ignore_ascii_case("missing.target.example.") {
+                reply.metadata.response_code = op::ResponseCode::NXDomain;
+                reply.authorities.push(rr::Record::from_rdata(
+                    rr::Name::from_ascii("target.example.").unwrap(),
+                    60,
+                    rr::RData::NS(rr::rdata::NS(
+                        rr::Name::from_ascii("ns1.target.example.").unwrap(),
+                    )),
+                ));
+                return Ok(reply);
+            }
             let ip = if got.eq_ignore_ascii_case(self.expected_qname) {
                 self.answer_ip
             } else {
                 Ipv4Addr::new(198, 51, 100, 99)
             };
-            let mut reply = build_dns_response_message(msg, true);
             reply.add_answer(rr::Record::from_rdata(
                 q.name().clone(),
                 60,
@@ -1170,6 +1185,14 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
         Arc::new(HostValue::Domain("relay.target.example".to_owned())),
     );
     hosts.insert(
+        "servfail.example.com",
+        Arc::new(HostValue::Domain("fail.target.example".to_owned())),
+    );
+    hosts.insert(
+        "nx.example.com",
+        Arc::new(HostValue::Domain("missing.target.example".to_owned())),
+    );
+    hosts.insert(
         "hop1.example.com",
         Arc::new(HostValue::Domain("hop2.example.com".to_owned())),
     );
@@ -1187,9 +1210,22 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
         "loop-b.example.com",
         Arc::new(HostValue::Domain("loop-a.example.com".to_owned())),
     );
+    for i in 0..9 {
+        hosts.insert(
+            &format!("d{i}.example.com"),
+            Arc::new(HostValue::Domain(format!("d{}.example.com", i + 1))),
+        );
+    }
+    hosts.insert(
+        "d9.example.com",
+        Arc::new(HostValue::Domain("relay.target.example".to_owned())),
+    );
 
     let mut resolver = EnhancedResolver::with_main(vec![upstream.clone()]);
     resolver.hosts = Some(Arc::new(hosts));
+    resolver.reverse_lookup_cache = Some(Arc::new(tokio::sync::RwLock::new(
+        lru_time_cache::LruCache::with_capacity(16),
+    )));
     let resolver: crate::app::dns::ThreadSafeDNSResolver = Arc::new(resolver);
 
     // Domain -> external target domain queries upstream for the mapped target.
@@ -1205,7 +1241,7 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
     );
     assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_chain);
 
-    // DNS server exchange returns CNAME + A for the mapped target.
+    // DNS server exchange returns CNAME + A and skips reverse lookup cache.
     let ans = exchange_with_resolver(
         &resolver,
         &query("proxy.example.com.", rr::RecordType::A),
@@ -1216,10 +1252,39 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
         EnhancedResolver::ip_list_of_message(&ans),
         vec![net::IpAddr::V4(Ipv4Addr::new(14, 23, 28, 67))]
     );
+    assert_eq!(
+        resolver
+            .cached_for(net::IpAddr::V4(Ipv4Addr::new(14, 23, 28, 67)))
+            .await,
+        None
+    );
 
-    // Cycle falls back to normal lookup without hanging.
+    // Upstream SERVFAIL omits synthetic CNAME.
+    let fail = exchange_with_resolver(
+        &resolver,
+        &query("servfail.example.com.", rr::RecordType::A),
+    )
+    .await?;
+    assert_eq!(fail.metadata.response_code, op::ResponseCode::ServFail);
+    assert!(fail.answers.is_empty());
+
+    // Upstream NXDOMAIN preserves CNAME and authority records.
+    let nx = exchange_with_resolver(
+        &resolver,
+        &query("nx.example.com.", rr::RecordType::A),
+    )
+    .await?;
+    assert_eq!(nx.metadata.response_code, op::ResponseCode::NXDomain);
+    assert!(matches!(nx.answers[0].data, rr::RData::CNAME(_)));
+    assert_eq!(nx.authorities.len(), 1);
+
+    // Cycle and excessive hop depth fall back to normal lookup.
     assert_eq!(
         resolver.resolve_v4("loop-a.example.com", false).await?,
+        Some(Ipv4Addr::new(198, 51, 100, 99))
+    );
+    assert_eq!(
+        resolver.resolve_v4("d0.example.com", false).await?,
         Some(Ipv4Addr::new(198, 51, 100, 99))
     );
     Ok(())
