@@ -20,7 +20,8 @@ use tokio::sync::mpsc;
 
 const DEFAULT_TCP_BUFFER_SIZE: usize = 256 * 1024; // 256 KiB
 const MIN_TCP_BUFFER_SIZE: usize = 16 * 1024; // 16 KiB
-const MAX_TCP_BUFFER_SIZE: usize = 1024 * 1024; // 1 MiB
+// Cap at the default so the env override can only reduce per-SYN allocation.
+const MAX_TCP_BUFFER_SIZE: usize = DEFAULT_TCP_BUFFER_SIZE;
 
 fn parse_tcp_buffer_size(raw: Option<&str>, default: usize) -> usize {
     raw.and_then(|s| s.trim().parse::<usize>().ok())

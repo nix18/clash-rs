@@ -553,6 +553,12 @@ impl Manager {
         }
     }
 
+    /// Returns the process memory footprint in bytes.
+    ///
+    /// On macOS this reads `ri_phys_footprint` (matching Activity Monitor and
+    /// macOS memory pressure, including compressed anonymous pages) and falls
+    /// back to `memory_stats` RSS if unavailable. `CLASH_RS_MEM_LIMIT_MB`
+    /// enforcement uses the same metric so reporting and limits stay aligned.
     pub fn memory_usage(&self) -> usize {
         #[cfg(target_os = "macos")]
         {
@@ -1010,6 +1016,27 @@ mod tests {
             u.download, 280,
             "download should be sum of both connections"
         );
+    }
+
+    #[tokio::test]
+    async fn check_memory_pressure_trims_closed_flows_and_updates_cache() {
+        let mgr = Manager::new();
+        let uuid = uuid::Uuid::from_u128(42);
+        let info = TrackerInfo {
+            uuid,
+            ..Default::default()
+        };
+        let (close, _closed) = tokio::sync::oneshot::channel();
+        mgr.track(Arc::new(info), close);
+        mgr.untrack(uuid);
+        assert_eq!(mgr.closed_flows_snapshot().len(), 1);
+
+        // Any live test process exceeds 1 byte, exercising cleanup + trim.
+        mgr.mem_limit_bytes.store(1, Ordering::Relaxed);
+        mgr.check_memory_pressure().await;
+
+        assert!(mgr.closed_flows_snapshot().is_empty());
+        assert!(mgr.mem_usage_cached.load(Ordering::Relaxed) > 0);
     }
 
     #[cfg(target_os = "macos")]
