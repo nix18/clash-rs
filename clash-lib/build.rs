@@ -65,8 +65,9 @@ fn main() -> anyhow::Result<()> {
             !v.is_empty()
                 && !v.contains("..")
                 && v.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                && v.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+                && v.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-')
+                })
         });
 
     let version = if let Some(tag_ver) = tag_version {
