@@ -194,7 +194,7 @@ impl EnhancedResolver {
                 m.add_query(q);
                 m.metadata.recursion_desired = true;
 
-                let result = self.exchange(&m).await.and_then(|reply| {
+                let result = self.exchange_inner(&m).await.and_then(|reply| {
                     let mut ips = Self::ip_list_of_message(&reply);
                     // An upstream may put records of the other family in the
                     // answer section; only keep the family that was asked for.
@@ -241,12 +241,17 @@ impl EnhancedResolver {
             let mut reply = build_dns_response_message(message, true);
             reply.metadata.response_code = upstream.metadata.response_code;
             reply.metadata.truncation = upstream.metadata.truncation;
-            reply.add_answer(rr::Record::from_rdata(
-                q.name().clone(),
-                super::super::server::DEFAULT_DNS_SERVER_TTL,
-                rr::RData::CNAME(rr::rdata::CNAME(target_fqdn)),
-            ));
-            reply.add_answers(upstream.answers.iter().cloned());
+            if !is_server_failure(&upstream) {
+                reply.add_answer(rr::Record::from_rdata(
+                    q.name().clone(),
+                    super::super::server::DEFAULT_DNS_SERVER_TTL,
+                    rr::RData::CNAME(rr::rdata::CNAME(target_fqdn)),
+                ));
+                reply.add_answers(upstream.answers.iter().cloned());
+                reply
+                    .authorities
+                    .extend(upstream.authorities.iter().cloned());
+            }
             return Ok(reply);
         }
 
@@ -365,14 +370,28 @@ impl EnhancedResolver {
     fn resolve_hosts_target<'a>(&'a self, host: &str) -> Option<ResolvedHost<'a>> {
         let hosts = self.hosts.as_ref()?;
         let mut current = normalize_domain(host);
+        let first = hosts.search(&current).and_then(|n| n.get_data())?;
+        let next = match first {
+            HostValue::Ips(ips) => return Some(ResolvedHost::Ips(ips.as_slice())),
+            HostValue::Domain(next) => normalize_domain(next),
+        };
+
         let mut visited = std::collections::HashSet::new();
-        visited.insert(current.clone());
-        let mut mapped = false;
+        visited.insert(current);
+        if !visited.insert(next.clone()) {
+            warn!(
+                host = host,
+                target = next,
+                "detected cycle in hosts domain mapping"
+            );
+            return None;
+        }
+        current = next;
 
         for _ in 0..MAX_HOSTS_CNAME_DEPTH {
             let Some(entry) = hosts.search(&current).and_then(|n| n.get_data())
             else {
-                return mapped.then_some(ResolvedHost::Domain(current));
+                return Some(ResolvedHost::Domain(current));
             };
             match entry {
                 HostValue::Ips(ips) => {
@@ -389,12 +408,11 @@ impl EnhancedResolver {
                         return None;
                     }
                     current = next_norm;
-                    mapped = true;
                 }
             }
         }
         warn!(host = host, "hosts domain mapping exceeded max depth");
-        Some(ResolvedHost::Domain(current))
+        None
     }
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
@@ -678,7 +696,7 @@ impl ClashResolver for EnhancedResolver {
             .trim_end_matches('.')
             .to_owned();
         let ip_list = EnhancedResolver::ip_list_of_message(&rv);
-        if !ip_list.is_empty() {
+        if !ip_list.is_empty() && self.resolve_hosts_target(&hostname).is_none() {
             for ip in ip_list {
                 self.save_reverse_lookup(ip, hostname.clone()).await;
             }
