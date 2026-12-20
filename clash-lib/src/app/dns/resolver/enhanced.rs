@@ -1,6 +1,9 @@
 use crate::{
     Error,
-    app::dns::helper::{build_dns_response_message, is_server_failure},
+    app::dns::{
+        config::HostValue,
+        helper::{build_dns_response_message, is_server_failure},
+    },
     common::{domain_name::normalize_domain, singleflight::SingleFlight, trie},
     dns::{
         ClashResolver, ResolverKind, RuleSets, ThreadSafeDNSClient,
@@ -74,10 +77,17 @@ fn pick_v6(ips: &[net::IpAddr]) -> Option<net::Ipv6Addr> {
         .choose(&mut rand::rng())
 }
 
+const MAX_HOSTS_CNAME_DEPTH: usize = 8;
+
+enum ResolvedHost<'a> {
+    Ips(&'a [net::IpAddr]),
+    Domain(String),
+}
+
 pub struct EnhancedResolver {
     ipv6: Arc<AtomicBool>,
     /// Shared with `proxy_resolver`
-    hosts: Option<Arc<trie::StringTrie<Vec<net::IpAddr>>>>,
+    hosts: Option<Arc<trie::StringTrie<HostValue>>>,
     main: Vec<ThreadSafeDNSClient>,
     pending_lookups: SingleFlight<op::Query, LookupResult>,
 
@@ -213,6 +223,45 @@ impl EnhancedResolver {
             .first()
             .ok_or_else(|| anyhow!("invalid query"))?;
 
+        if EnhancedResolver::is_ip_request(q)
+            && let Some(domain) = EnhancedResolver::domain_name_of_message(message)
+            && let Some(ResolvedHost::Domain(target)) =
+                self.resolve_hosts_target(&domain)
+        {
+            let target_fqdn = rr::Name::from_str_relaxed(&target)
+                .map_err(|_| anyhow!("invalid hosts target domain: {target}"))?
+                .append_domain(&rr::Name::root())?;
+            let mut target_query = q.clone();
+            target_query.set_name(target_fqdn.clone());
+            let mut target_msg = op::Message::query();
+            target_msg.add_query(target_query);
+            target_msg.metadata.recursion_desired =
+                message.metadata.recursion_desired;
+            let upstream = self.exchange_inner(&target_msg).await?;
+            let mut reply = build_dns_response_message(message, true);
+            reply.metadata.response_code = upstream.metadata.response_code;
+            reply.metadata.truncation = upstream.metadata.truncation;
+            reply.add_answer(rr::Record::from_rdata(
+                q.name().clone(),
+                super::super::server::DEFAULT_DNS_SERVER_TTL,
+                rr::RData::CNAME(rr::rdata::CNAME(target_fqdn)),
+            ));
+            reply.add_answers(upstream.answers.iter().cloned());
+            return Ok(reply);
+        }
+
+        self.exchange_inner(message).await
+    }
+
+    async fn exchange_inner(
+        &self,
+        message: &op::Message,
+    ) -> anyhow::Result<op::Message> {
+        let q = message
+            .queries
+            .first()
+            .ok_or_else(|| anyhow!("invalid query"))?;
+
         trace!(q = q.to_string(), "start");
 
         let cache_generation = if let Some(lru_lock) = &self.lru_cache
@@ -313,9 +362,39 @@ impl EnhancedResolver {
             .is_some_and(|domains| domains.search(&normalize_domain(host)).is_some())
     }
 
-    fn hosts_entry(&self, host: &str) -> Option<&[net::IpAddr]> {
-        let node = self.hosts.as_ref()?.search(&normalize_domain(host))?;
-        node.get_data().map(Vec::as_slice)
+    fn resolve_hosts_target<'a>(&'a self, host: &str) -> Option<ResolvedHost<'a>> {
+        let hosts = self.hosts.as_ref()?;
+        let mut current = normalize_domain(host);
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(current.clone());
+        let mut mapped = false;
+
+        for _ in 0..MAX_HOSTS_CNAME_DEPTH {
+            let Some(entry) = hosts.search(&current).and_then(|n| n.get_data())
+            else {
+                return mapped.then_some(ResolvedHost::Domain(current));
+            };
+            match entry {
+                HostValue::Ips(ips) => {
+                    return Some(ResolvedHost::Ips(ips.as_slice()));
+                }
+                HostValue::Domain(next) => {
+                    let next_norm = normalize_domain(next);
+                    if !visited.insert(next_norm.clone()) {
+                        warn!(
+                            host = host,
+                            target = next_norm,
+                            "detected cycle in hosts domain mapping"
+                        );
+                        return None;
+                    }
+                    current = next_norm;
+                    mapped = true;
+                }
+            }
+        }
+        warn!(host = host, "hosts domain mapping exceeded max depth");
+        Some(ResolvedHost::Domain(current))
     }
 
     fn fake_dns_for(&self, host: &str) -> Option<&FakeDns> {
@@ -506,15 +585,18 @@ impl ClashResolver for EnhancedResolver {
             return Ok(Some(ip));
         }
 
-        if let Some(v) = self.hosts_entry(host) {
-            return Ok(pick_v4(v));
-        }
+        let lookup_host = match self.resolve_hosts_target(host) {
+            Some(ResolvedHost::Ips(v)) => return Ok(pick_v4(v)),
+            Some(ResolvedHost::Domain(target)) => target,
+            None => {
+                if enhanced && let Some(fake) = self.fake_dns_for(host) {
+                    return Ok(fake.lookup_v4(host).await);
+                }
+                host.to_owned()
+            }
+        };
 
-        if enhanced && let Some(fake) = self.fake_dns_for(host) {
-            return Ok(fake.lookup_v4(host).await);
-        }
-
-        match self.lookup_ip(host, rr::RecordType::A).await {
+        match self.lookup_ip(&lookup_host, rr::RecordType::A).await {
             Ok(result) => Ok(result
                 .iter()
                 .filter_map(|ip| match ip {
@@ -540,15 +622,18 @@ impl ClashResolver for EnhancedResolver {
             return Err(Error::DNSError("ipv6 disabled".into()).into());
         }
 
-        if let Some(v) = self.hosts_entry(host) {
-            return Ok(pick_v6(v));
-        }
+        let lookup_host = match self.resolve_hosts_target(host) {
+            Some(ResolvedHost::Ips(v)) => return Ok(pick_v6(v)),
+            Some(ResolvedHost::Domain(target)) => target,
+            None => {
+                if enhanced && let Some(fake) = self.fake_dns_for(host) {
+                    return Ok(fake.lookup_v6(host).await);
+                }
+                host.to_owned()
+            }
+        };
 
-        if enhanced && let Some(fake) = self.fake_dns_for(host) {
-            return Ok(fake.lookup_v6(host).await);
-        }
-
-        match self.lookup_ip(host, rr::RecordType::AAAA).await {
+        match self.lookup_ip(&lookup_host, rr::RecordType::AAAA).await {
             Ok(result) => Ok(result
                 .iter()
                 .filter_map(|ip| match ip {
@@ -646,7 +731,7 @@ impl ClashResolver for EnhancedResolver {
     }
 
     async fn answers_with_fake_ip(&self, host: &str) -> bool {
-        if self.hosts_entry(host).is_some() {
+        if self.resolve_hosts_target(host).is_some() {
             return false;
         }
         self.fake_dns_for(host).is_some()
@@ -665,12 +750,19 @@ impl ClashResolver for EnhancedResolver {
         let fqdn = query.name().to_ascii();
         let host = fqdn.trim_end_matches('.');
         let wants_v4 = kind == rr::RecordType::A;
-        let data = match self.hosts_entry(host) {
+        let data = match self.resolve_hosts_target(host) {
             // Not saved for the reverse lookup: the dispatcher would dial the
             // name, which a remote proxy resolves without `hosts`.
-            Some(ips) if wants_v4 => pick_v4(ips).map(rr::RData::from),
-            Some(ips) if self.ipv6() => pick_v6(ips).map(rr::RData::from),
-            Some(_) => None,
+            Some(ResolvedHost::Ips(ips)) if wants_v4 => {
+                pick_v4(ips).map(rr::RData::from)
+            }
+            Some(ResolvedHost::Ips(ips)) if self.ipv6() => {
+                pick_v6(ips).map(rr::RData::from)
+            }
+            Some(ResolvedHost::Ips(_)) => None,
+            // Domain-to-domain `hosts` mappings resolve via upstream DNS in
+            // `exchange()`, bypassing fake-IP.
+            Some(ResolvedHost::Domain(_)) => return None,
             None => {
                 let pool = self.fake_dns_for(host)?;
                 if wants_v4 {
