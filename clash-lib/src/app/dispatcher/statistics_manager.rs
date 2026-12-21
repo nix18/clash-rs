@@ -1126,6 +1126,10 @@ mod tests {
     #[tokio::test]
     async fn check_memory_pressure_trims_closed_flows_and_updates_cache() {
         let mgr = Manager::new();
+        // QEMU user mode reports every smaps Rss as 0.
+        if mgr.memory_usage() == 0 {
+            return;
+        }
         let uuid = uuid::Uuid::from_u128(42);
         let info = TrackerInfo {
             uuid,
