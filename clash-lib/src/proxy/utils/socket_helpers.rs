@@ -452,12 +452,11 @@ pub fn new_dual_stack_udp_socket(
     let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
     let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
 
-    // Android and FreeBSD do not bind to the interface, so the OS may still
-    // route IPv6 elsewhere. Elsewhere an IPv4-only interface rejects IPv6
-    // binding (WSAEINVAL on Windows with TCP/IPv6 disabled).
-    let iface =
-        iface.filter(|_| !cfg!(any(target_os = "android", target_os = "freebsd")));
-    let want_v6 = iface.is_none_or(|i| i.addr_v6.is_some() || i.addr_v4.is_none());
+    // An IPv4-only interface rejects binding IPv6 by family (WSAEINVAL on
+    // Windows with TCP/IPv6 disabled). Elsewhere binding ignores the family
+    // or does not happen, so keep dual-stack for link-local IPv6.
+    let want_v6 = !cfg!(any(windows, target_vendor = "apple"))
+        || iface.is_none_or(|i| i.addr_v6.is_some() || i.addr_v4.is_none());
     let (socket, bind_addr) = match want_v6
         .then(|| try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM))
     {
@@ -773,7 +772,7 @@ mod tests {
 
     /// An IPv4-only interface gets an IPv4 socket: binding IPv6 to it fails
     /// with WSAEINVAL on Windows adapters with TCP/IPv6 disabled.
-    #[cfg(not(any(target_os = "android", target_os = "freebsd")))]
+    #[cfg(any(windows, target_vendor = "apple"))]
     #[tokio::test]
     async fn dual_stack_socket_on_ipv4_only_interface_is_ipv4() -> io::Result<()> {
         let Some(OutboundInterface::Explicit(mut info)) = find_loopback_iface()
@@ -781,16 +780,11 @@ mod tests {
             return Ok(());
         };
         info.addr_v6 = None;
-        let result = new_dual_stack_udp_socket(
+        let socket = new_dual_stack_udp_socket(
             Some(&OutboundInterface::Explicit(info)),
             None,
-        );
-        // SO_BINDTODEVICE needs CAP_NET_RAW.
-        #[cfg(target_os = "linux")]
-        if result.is_err() {
-            return Ok(());
-        }
-        assert!(result?.local_addr()?.is_ipv4());
+        )?;
+        assert!(socket.local_addr()?.is_ipv4());
         Ok(())
     }
 
