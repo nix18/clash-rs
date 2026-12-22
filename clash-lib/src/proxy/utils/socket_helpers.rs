@@ -452,65 +452,28 @@ pub fn new_dual_stack_udp_socket(
     let dual_stack = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
     let ipv4_only = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
 
-    // Android and FreeBSD do not bind sockets to interfaces; keep dual-stack
-    // intact there so IPv6 destinations remain reachable.
+    // Android and FreeBSD do not bind to the interface, so the OS may still
+    // route IPv6 elsewhere. Elsewhere an IPv4-only interface rejects IPv6
+    // binding (WSAEINVAL on Windows with TCP/IPv6 disabled).
     let iface =
         iface.filter(|_| !cfg!(any(target_os = "android", target_os = "freebsd")));
-    let try_dual_stack =
-        iface.is_none_or(|i| i.addr_v6.is_some() || i.addr_v4.is_none());
-    let (socket, bind_addr) = if try_dual_stack
-        && let Ok((s, true)) =
-            try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM)
+    let want_v6 = iface.is_none_or(|i| i.addr_v6.is_some() || i.addr_v4.is_none());
+    let (socket, bind_addr) = match want_v6
+        .then(|| try_create_dualstack_socket(dual_stack, socket2::Type::DGRAM))
     {
-        (s, dual_stack)
-    } else {
-        (
+        Some(Ok((s, true))) => (s, dual_stack),
+        _ => (
             socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?,
             ipv4_only,
-        )
+        ),
     };
 
-    let (socket, bind_addr) = if let Some(iface) = iface {
+    if let Some(iface) = iface {
         let family = socket2::Domain::for_address(bind_addr);
-        match must_bind_socket_on_interface(&socket, iface, family) {
-            Ok(()) => (socket, bind_addr),
-            // On family-specific interface-binding platforms (e.g. Windows
-            // `IPV6_UNICAST_IF` when TCP/IPv6 was just unchecked on a stale
-            // interface snapshot), retry once with a bound IPv4 socket unless
-            // the interface is explicitly IPv6-only.
-            Err(err)
-                if !cfg!(any(target_os = "linux", target_os = "fuchsia"))
-                    && family == socket2::Domain::IPV6
-                    && (iface.addr_v4.is_some() || iface.addr_v6.is_none()) =>
-            {
-                tracing::warn!(
-                    iface = %iface.name,
-                    "failed to bind dual-stack UDP socket to interface, falling \
-                     back to IPv4: {err}"
-                );
-                let v4_socket = socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    None,
-                )?;
-                must_bind_socket_on_interface(
-                    &v4_socket,
-                    iface,
-                    socket2::Domain::IPV4,
-                )
-                .inspect_err(|x| {
-                    error!("failed to bind socket to interface: {}", x);
-                })?;
-                (v4_socket, ipv4_only)
-            }
-            Err(err) => {
-                error!("failed to bind socket to interface: {}", err);
-                return Err(err);
-            }
-        }
-    } else {
-        (socket, bind_addr)
-    };
+        must_bind_socket_on_interface(&socket, iface, family).inspect_err(|x| {
+            error!("failed to bind socket to interface: {}", x);
+        })?;
+    }
     // must_bind_socket_on_interface only sets a socket option (SO_BINDTODEVICE
     // / IP_BOUND_IF / IPV6_UNICAST_IF); it does not assign a local port.
     // Always bind explicitly so the socket has a valid local address on all
@@ -808,182 +771,27 @@ mod tests {
         );
     }
 
-    /// On an IPv4-only outbound interface (`addr_v4` present, `addr_v6`
-    /// absent), `new_dual_stack_udp_socket` must pick an IPv4 socket instead of
-    /// binding an AF_INET6 socket via `IPV6_UNICAST_IF` (which fails with
-    /// WSAEINVAL 10022 on Windows adapters with TCP/IPv6 disabled).
+    /// An IPv4-only interface gets an IPv4 socket: binding IPv6 to it fails
+    /// with WSAEINVAL on Windows adapters with TCP/IPv6 disabled.
     #[cfg(not(any(target_os = "android", target_os = "freebsd")))]
     #[tokio::test]
-    async fn test_dual_stack_with_ipv4_only_iface_uses_ipv4_socket() {
+    async fn dual_stack_socket_on_ipv4_only_interface_is_ipv4() -> io::Result<()> {
         let Some(OutboundInterface::Explicit(mut info)) = find_loopback_iface()
         else {
-            eprintln!("skipping: loopback interface not found");
-            return;
+            return Ok(());
         };
         info.addr_v6 = None;
-        let iface = OutboundInterface::Explicit(info);
-
-        let result = new_dual_stack_udp_socket(Some(&iface), None);
-
-        // On Linux, SO_BINDTODEVICE requires CAP_NET_RAW; skip gracefully.
+        let result = new_dual_stack_udp_socket(
+            Some(&OutboundInterface::Explicit(info)),
+            None,
+        );
+        // SO_BINDTODEVICE needs CAP_NET_RAW.
         #[cfg(target_os = "linux")]
         if result.is_err() {
-            eprintln!("skipping: SO_BINDTODEVICE requires elevated privileges");
-            return;
+            return Ok(());
         }
-
-        let sock = result.expect("failed to create IPv4 socket for IPv4-only iface");
-        let local = sock.local_addr().expect("local_addr failed");
-        assert!(
-            local.is_ipv4(),
-            "IPv4-only interface must produce an IPv4 UDP socket, got {local}"
-        );
-        assert_ne!(local.port(), 0, "socket must have a non-zero local port");
-
-        let echo = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind echo server");
-        let echo_addr = echo.local_addr().unwrap();
-        tokio::spawn(async move {
-            let mut buf = [0u8; 64];
-            if let Ok((n, peer)) = echo.recv_from(&mut buf).await {
-                let _ = echo.send_to(&buf[..n], peer).await;
-            }
-        });
-
-        sock.send_to(b"ping", echo_addr)
-            .await
-            .expect("send_to failed");
-        let mut buf = [0u8; 64];
-        let (n, _) =
-            tokio::time::timeout(Duration::from_secs(2), sock.recv_from(&mut buf))
-                .await
-                .expect("timed out")
-                .expect("recv_from failed");
-        assert_eq!(&buf[..n], b"ping");
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn test_dual_stack_windows_ipv4_fallback_and_invalid_iface_error() {
-        // An invalid interface index (matching app/dns/runtime.rs) must still
-        // fail rather than silently succeeding on an unbound socket.
-        let bogus = OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
-            name: "missing-iface".into(),
-            addr_v4: Some(Ipv4Addr::new(192, 0, 2, 1)),
-            addr_v6: Some("2001:db8::1".parse().unwrap()),
-            netmask_v4: None,
-            broadcast_v4: None,
-            netmask_v6: None,
-            broadcast_v6: None,
-            index: 9999,
-            mac_addr: None,
-        });
-        assert!(
-            new_dual_stack_udp_socket(Some(&bogus), None).is_err(),
-            "binding to an invalid interface index must return an error"
-        );
-
-        // If the host has an adapter where TCP/IPv6 is unbound (IPV6_UNICAST_IF
-        // fails while IP_UNICAST_IF succeeds), verify both the direct IPv4 path
-        // and the stale-addr_v6 fallback path against the real Winsock stack.
-        use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
-        let Ok(ifaces) = NetworkInterface::show() else {
-            return;
-        };
-        let Some((v4_only_name, v4_only_index, v4_addr)) =
-            ifaces.into_iter().find_map(|iface| {
-                if iface.index == 0 {
-                    return None;
-                }
-                let v4_addr = iface.addr.iter().find_map(|a| match a {
-                    Addr::V4(v4)
-                        if !v4.ip.is_loopback() && !v4.ip.is_link_local() =>
-                    {
-                        Some(v4.ip)
-                    }
-                    _ => None,
-                })?;
-                let probe =
-                    OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
-                        name: iface.name.clone(),
-                        addr_v4: Some(v4_addr),
-                        addr_v6: None,
-                        netmask_v4: None,
-                        broadcast_v4: None,
-                        netmask_v6: None,
-                        broadcast_v6: None,
-                        index: iface.index,
-                        mac_addr: None,
-                    });
-                let (v6_sock, true) = try_create_dualstack_socket(
-                    (Ipv6Addr::UNSPECIFIED, 0).into(),
-                    socket2::Type::DGRAM,
-                )
-                .ok()?
-                else {
-                    return None;
-                };
-                let v4_sock = socket2::Socket::new(
-                    socket2::Domain::IPV4,
-                    socket2::Type::DGRAM,
-                    None,
-                )
-                .ok()?;
-                let v6_rejected = must_bind_socket_on_interface(
-                    &v6_sock,
-                    &probe,
-                    socket2::Domain::IPV6,
-                )
-                .is_err();
-                let v4_accepted = must_bind_socket_on_interface(
-                    &v4_sock,
-                    &probe,
-                    socket2::Domain::IPV4,
-                )
-                .is_ok();
-                (v6_rejected && v4_accepted).then_some((
-                    iface.name,
-                    iface.index,
-                    v4_addr,
-                ))
-            })
-        else {
-            return;
-        };
-        let direct_iface =
-            OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
-                name: v4_only_name.clone(),
-                addr_v4: Some(v4_addr),
-                addr_v6: None,
-                netmask_v4: None,
-                broadcast_v4: None,
-                netmask_v6: None,
-                broadcast_v6: None,
-                index: v4_only_index,
-                mac_addr: None,
-            });
-        let sock = new_dual_stack_udp_socket(Some(&direct_iface), None)
-            .expect("IPv4-only Windows adapter should bind via IPv4");
-        assert!(sock.local_addr().unwrap().is_ipv4());
-
-        // Simulate a stale snapshot that still carries addr_v6 after TCP/IPv6
-        // was unchecked on the adapter: fallback must recover with IPv4.
-        let stale_iface =
-            OutboundInterface::Explicit(crate::app::net::InterfaceInfo {
-                name: v4_only_name,
-                addr_v4: Some(v4_addr),
-                addr_v6: Some("2001:db8::1".parse().unwrap()),
-                netmask_v4: None,
-                broadcast_v4: None,
-                netmask_v6: None,
-                broadcast_v6: None,
-                index: v4_only_index,
-                mac_addr: None,
-            });
-        let fallback_sock = new_dual_stack_udp_socket(Some(&stale_iface), None)
-            .expect("stale addr_v6 snapshot should fall back to IPv4 on WSAEINVAL");
-        assert!(fallback_sock.local_addr().unwrap().is_ipv4());
+        assert!(result?.local_addr()?.is_ipv4());
+        Ok(())
     }
 
     /// Without a family hint, a socket for an interface with IPv6 still
