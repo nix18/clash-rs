@@ -29,6 +29,7 @@
 - **纯 IPv4 网卡 UDP 绑定修复**（[上游 PR #1927](https://github.com/oxi-proxy/clash-rs/pull/1927)）：在 Windows/Apple 纯 IPv4 网卡上直接创建 IPv4 UDP 套接字，避免直连 DNS/UDP 触发 `WSAEINVAL (10022)` 失败。
 - **`GET /providers/proxies` 共享节点快照去重**（[上游 PR #1965](https://github.com/oxi-proxy/clash-rs/pull/1965)）：按出站句柄指针去重并复用单次查询结果，消除多策略组订阅下的重复堆分配尖峰与 Windows 堆碎片滞留。
 - **Windows 私有提交内存口径对齐**（[上游 PR #1966](https://github.com/oxi-proxy/clash-rs/pull/1966)）：Windows 上 `/memory` 与 `CLASH_RS_MEM_LIMIT_MB` 改为读取 `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`，排除共享 DLL 与可执行映像映射。
+- **TUN 启动期网络监听首次出站校验**（[上游 PR #1969](https://github.com/oxi-proxy/clash-rs/pull/1969)）：打开系统路由事件源后执行一次非侵入式初始检查，消除开机阶段出口网卡晚于配置解析就绪时的竞态丢事件问题，并在初始无可用出口网卡时自动进入退避重试，避免 TUN 路由黑洞。
 
 ### 版本号与产物下载
 

@@ -29,6 +29,7 @@ This fork ([nix18/clash-rs](https://github.com/nix18/clash-rs)) tracks upstream 
 - **IPv4 UDP socket binding on IPv4-only interfaces** ([upstream PR #1927](https://github.com/oxi-proxy/clash-rs/pull/1927)): selects an IPv4 UDP socket when binding to IPv4-only interfaces on Windows/Apple targets so outbound UDP/DNS does not fail with `WSAEINVAL` (os error 10022).
 - **Deduplicated proxy snapshots in `GET /providers/proxies`** ([upstream PR #1965](https://github.com/oxi-proxy/clash-rs/pull/1965)): interns shared outbound handlers by pointer identity before fetching snapshots, eliminating redundant per-group map allocations and heap spikes on profiles with many proxy groups.
 - **Windows private commit memory accounting** ([upstream PR #1966](https://github.com/oxi-proxy/clash-rs/pull/1966)): reports `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` in `StatisticsManager::memory_usage()` on Windows so `/memory` and `CLASH_RS_MEM_LIMIT_MB` exclude shared DLL and executable mappings.
+- **Initial outbound interface verification on TUN startup** ([upstream PR #1969](https://github.com/oxi-proxy/clash-rs/pull/1969)): runs a non-disruptive initial network-watch verification after opening the OS route/link event source so cold-boot interfaces that appear before monitoring starts (or start missing) rebind automatically without getting stuck in a TUN routing loop.
 
 ### Release Versioning & Downloads
 
