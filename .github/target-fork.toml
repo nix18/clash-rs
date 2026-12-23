@@ -44,16 +44,17 @@ extra-args = "-F standard,naive-static,naive-download"
 nasm = true
 skip-test = true
 
-# macOS
+# macOS (use Apple Silicon `macos-15` runners: native tests on aarch64,
+# universal SDK cross-build for x86_64, avoiding congested macos-15-intel pool)
 [[target]]
-os = "macos-15-intel"
-target = "x86_64-apple-darwin"
-release-name = "x86_64-apple-darwin"
+os = "macos-15"
+target = "aarch64-apple-darwin"
+release-name = "aarch64-apple-darwin"
 extra-args = "-F plus,naive-static,naive-download"
 
 [[target]]
-os = "macos-15-intel"
-target = "aarch64-apple-darwin"
-release-name = "aarch64-apple-darwin"
+os = "macos-15"
+target = "x86_64-apple-darwin"
+release-name = "x86_64-apple-darwin"
 skip-test = true
 extra-args = "-F plus,naive-static,naive-download"
