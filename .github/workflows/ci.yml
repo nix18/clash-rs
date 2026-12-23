@@ -31,7 +31,7 @@ jobs:
       ${{ !(github.ref == 'refs/heads/master' && startsWith(github.event.head_commit.message, 'chore: bump version to v')) }}
     permissions:
       contents: write
-    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@ea24813170e1e82f3c42d05a0bcf43e915c6a1a3
+    uses: rust-proxy/workflows/.github/workflows/rust-build.yml@a0ffa46e298e8871be337d22d01090faf515f228
     secrets:
       sentry-dsn: ${{ secrets.SENTRY_DSN }}
     with:
