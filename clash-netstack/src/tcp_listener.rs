@@ -24,7 +24,8 @@ use tokio::sync::mpsc;
 
 // Each local TCP flow has two smoltcp buffers and two application rings.
 // Keep the extension's budget bounded without shrinking the desktop window,
-// while allowing desktop hosts to tune it via CLASH_RS_NETSTACK_TCP_BUFFER_BYTES.
+// while allowing desktop hosts to tune it via
+// CLASH_RS_NETSTACK_TCP_BUFFER_BYTES.
 const DEFAULT_TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") {
     64 * 1024
 } else {
