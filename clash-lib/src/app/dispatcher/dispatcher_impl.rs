@@ -16,7 +16,10 @@ use crate::{
         datagram::{UdpPacket, is_sink_closed},
         utils::ToCanonical,
     },
-    session::{Session, SocksAddr},
+    session::{
+        ConnectDiagnostics, ConnectStageName, ConnectStageOutcome, Network, Session,
+        SocksAddr,
+    },
 };
 use futures::{FutureExt, SinkExt, StreamExt, stream::FuturesUnordered};
 // 32-bit MIPS has no native 64-bit atomics; use portable_atomic like the rest
@@ -44,11 +47,15 @@ use super::{
     statistics_manager::Manager,
 };
 
-// SS2022 (AEAD-2022) MAX_PACKET_SIZE is 0xFFFF (65535 bytes). Using a relay
-// buffer smaller than that forces the cipher to split every full packet into
-// multiple smaller encrypted chunks, multiplying encrypt/decrypt overhead.
-// Classic AEAD ciphers cap at 0x3FFF (16383 bytes) so they are unaffected.
-const DEFAULT_BUFFER_SIZE: usize = 64 * 1024;
+/// An explicit size wins; iOS defaults small to fit the Network Extension
+/// memory limit.
+fn relay_buffer_size(explicit: Option<usize>, ios: bool) -> usize {
+    explicit.unwrap_or(if ios {
+        super::relay::SMALL_BUFFER_SIZE
+    } else {
+        super::relay::DEFAULT_BUFFER_SIZE
+    })
+}
 
 pub struct Dispatcher {
     outbound_manager: ThreadSafeOutboundManager,
@@ -64,6 +71,16 @@ pub struct Dispatcher {
     default_interface: SharedOutboundInterface,
 }
 
+pub(crate) struct DispatcherOptions {
+    pub outbound_manager: ThreadSafeOutboundManager,
+    pub router: ArcRouter,
+    pub resolver: ThreadSafeDNSResolver,
+    pub mode: RunMode,
+    pub statistics_manager: Arc<Manager>,
+    pub tcp_buffer_size: Option<usize>,
+    pub default_interface: SharedOutboundInterface,
+}
+
 impl Debug for Dispatcher {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Dispatcher").finish()
@@ -71,24 +88,23 @@ impl Debug for Dispatcher {
 }
 
 impl Dispatcher {
-    pub fn new(
-        outbound_manager: ThreadSafeOutboundManager,
-        router: ArcRouter,
-        resolver: ThreadSafeDNSResolver,
-        mode: RunMode,
-        statistics_manager: Arc<Manager>,
-        tcp_buffer_size: Option<usize>,
-        default_interface: SharedOutboundInterface,
-    ) -> Self {
+    pub(crate) fn record_failed_connection(&self, sess: &Session, error: &str) {
+        self.manager.record_failed_connection(sess, error);
+    }
+
+    pub(crate) fn new(options: DispatcherOptions) -> Self {
         Self {
-            default_interface,
-            outbound_manager,
-            router,
-            resolver,
-            mode: Arc::new(AtomicU8::new(mode as u8)),
-            manager: statistics_manager,
+            default_interface: options.default_interface,
+            outbound_manager: options.outbound_manager,
+            router: options.router,
+            resolver: options.resolver,
+            mode: Arc::new(AtomicU8::new(options.mode as u8)),
+            manager: options.statistics_manager,
             dial_failures: DialFailures::default(),
-            tcp_buffer_size: tcp_buffer_size.unwrap_or(DEFAULT_BUFFER_SIZE),
+            tcp_buffer_size: relay_buffer_size(
+                options.tcp_buffer_size,
+                cfg!(target_os = "ios"),
+            ),
         }
     }
 
@@ -154,18 +170,37 @@ impl Dispatcher {
         mut lhs: AnyStream,
         proxy: Option<&str>,
     ) {
+        sess.connect_diagnostics.record_event_once(
+            ConnectStageName::InboundReceived,
+            crate::session::ConnectStageOutcome::Success,
+            None,
+        );
+        let diagnostic_started = std::time::Instant::now();
         let dest: SocksAddr =
             match reverse_lookup(&self.resolver, &sess.destination).await {
                 Some(dest) => dest,
                 None => {
+                    sess.connect_diagnostics.record(
+                        ConnectStageName::TargetResolution,
+                        diagnostic_started,
+                        &Err(std::io::Error::other("target resolution failed")),
+                    );
+                    self.manager
+                        .record_failed_connection(&sess, "target resolution failed");
                     debug!("failed to resolve destination {}", sess);
                     return;
                 }
             };
+        sess.connect_diagnostics.record(
+            ConnectStageName::TargetResolution,
+            diagnostic_started,
+            &Ok(()),
+        );
 
         sess.destination = dest.clone();
 
         let mode = self.get_mode();
+        let routing_started = std::time::Instant::now();
         let Some((outbound_name, handler, rule)) = select_outbound(
             &mut sess,
             mode,
@@ -176,14 +211,37 @@ impl Dispatcher {
         )
         .await
         else {
+            sess.connect_diagnostics.record(
+                ConnectStageName::RouteSelection,
+                routing_started,
+                &Err(std::io::Error::other("no outbound selected")),
+            );
+            self.manager
+                .record_failed_connection(&sess, "no outbound selected");
             return;
         };
+        sess.connect_diagnostics.record(
+            ConnectStageName::RouteSelection,
+            routing_started,
+            &Ok(()),
+        );
 
-        match handler
+        sess.quality_run = self.manager.proxy_quality().run();
+        sess.record_proxy_attempt(handler.as_ref(), None);
+        let outbound_started = std::time::Instant::now();
+        let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
             .instrument(info_span!("connect_stream", outbound_name = outbound_name,))
-            .await
-        {
+            .await;
+        sess.connect_diagnostics.record(
+            ConnectStageName::OutboundConnect,
+            outbound_started,
+            &connect_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|err| std::io::Error::other(err.to_string())),
+        );
+        match connect_result {
             Ok(rhs) => {
                 debug!("remote connection established {}", sess);
                 let (tracker, closed) = Tracker::new(
@@ -276,11 +334,15 @@ impl Dispatcher {
                     "failed to establish remote connection {}, error: {}",
                     sess, err
                 );
+                let failure = self
+                    .manager
+                    .record_failed_connection(&sess, err.to_string());
                 self.dial_failures.record(
                     &sess,
                     &outbound_name,
                     rule.map(|r| r.matcher()),
                     &err,
+                    failure,
                 );
                 if let Err(e) = lhs.shutdown().await {
                     warn!("error closing local connection {}: {}", sess, e)
@@ -355,6 +417,10 @@ impl Dispatcher {
             // Never waits on the outbound: a slow connect or a congested
             // association must not hold up other flows of this session.
             let send = async |route: &CachedRoute, packet: UdpPacket| {
+                let mut attempt_session = route.sess.clone();
+                attempt_session.connect_diagnostics =
+                    route.sess.connect_diagnostics.fork();
+                attempt_session.attempted_proxies = Default::default();
                 let Some(handler) = outbound_handler(
                     &outbound_manager,
                     &route.outbound_name,
@@ -368,6 +434,7 @@ impl Dispatcher {
                     outbound_name: route.outbound_name.clone(),
                     src_addr: packet.src_addr.clone().must_into_socket_addr(),
                     destination: None,
+                    iface: route.sess.iface.as_ref().map(|iface| iface.index),
                 };
                 let handlers =
                     UdpSessionHandlers::new(&handlers_in_use(&handler).await);
@@ -380,7 +447,7 @@ impl Dispatcher {
                         |forwarder, activity| {
                             tokio::spawn(connect_udp_association(
                                 handler.clone(),
-                                route.sess.clone(),
+                                attempt_session,
                                 resolver.clone(),
                                 manager.clone(),
                                 dial_failures.clone(),
@@ -402,6 +469,7 @@ impl Dispatcher {
             let mut routing = FuturesUnordered::new();
             let mut waiting: HashMap<(RouteKey, SocksAddr, RunMode), Vec<_>> =
                 HashMap::new();
+            let mut failed_destinations = HashSet::new();
             loop {
                 let packet = tokio::select! {
                     Some(routed) = routing.next() => {
@@ -430,13 +498,48 @@ impl Dispatcher {
                     dst_addr: packet.dst_addr.clone(),
                     inbound_user: packet.inbound_user.clone(),
                 };
+                let flow_started = std::time::Instant::now();
+                let diagnostics = ConnectDiagnostics::with_start(flow_started);
+                diagnostics.record_event_at(
+                    ConnectStageName::InboundDatagramReceived,
+                    flow_started,
+                    ConnectStageOutcome::Success,
+                    None,
+                );
+                let resolution_started = std::time::Instant::now();
                 // Resolved on every packet: a fake IP can be reassigned to
                 // another domain while a flow is cached.
                 let Some(dest) = reverse_lookup(&resolver, &packet.dst_addr).await
                 else {
+                    let resolution_error = std::io::Error::other(
+                        "datagram destination resolution failed",
+                    );
+                    diagnostics.record(
+                        ConnectStageName::DestinationResolution,
+                        resolution_started,
+                        &Err(std::io::Error::other(resolution_error.to_string())),
+                    );
+                    if failed_destinations.len() < 128
+                        && failed_destinations.insert(packet.dst_addr.clone())
+                    {
+                        let mut failed_session = sess.clone();
+                        failed_session.network = Network::Udp;
+                        failed_session.source = key.src_addr.to_canonical();
+                        failed_session.destination = packet.dst_addr.clone();
+                        failed_session.connect_diagnostics = diagnostics;
+                        manager.record_failed_connection(
+                            &failed_session,
+                            resolution_error.to_string(),
+                        );
+                    }
                     debug!("failed to resolve destination {}", packet.dst_addr);
                     continue;
                 };
+                diagnostics.record(
+                    ConnectStageName::DestinationResolution,
+                    resolution_started,
+                    &Ok(()),
+                );
                 if let Some(route) = routes.get(&key, mode, &dest) {
                     send(route, packet).await;
                     continue;
@@ -451,6 +554,7 @@ impl Dispatcher {
                 let (key, dest, _) = flow.clone();
                 let mut route = Box::pin(route_udp_flow(
                     &sess,
+                    diagnostics,
                     key,
                     dest,
                     mode,
@@ -514,7 +618,7 @@ async fn select_outbound<'a>(
 
 /// Picks the outbound name (and matching rule) for `sess`, applying the
 /// rule's interface binding.
-async fn route_session<'a>(
+pub(crate) async fn route_session<'a>(
     sess: &mut Session,
     mode: RunMode,
     router: &'a ArcRouter,
@@ -552,7 +656,7 @@ async fn route_session<'a>(
 
 /// Looks up the handler for `outbound_name`; an unknown name falls back to
 /// DIRECT unless it is a tunnel's fixed proxy.
-async fn outbound_handler(
+pub(crate) async fn outbound_handler(
     mgr: &ThreadSafeOutboundManager,
     outbound_name: &str,
     tunnel: bool,
@@ -572,7 +676,9 @@ async fn outbound_handler(
 
 /// `handler` and the members selected below it. Ends at a plain outbound or at
 /// a group that picks its member on connect.
-async fn active_chain(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler> {
+pub(crate) async fn active_chain(
+    handler: &AnyOutboundHandler,
+) -> Vec<AnyOutboundHandler> {
     let mut chain = vec![];
     let mut next = Some(handler.clone());
     while let Some(handler) = next {
@@ -644,6 +750,7 @@ async fn single_udp_destination(handler: &AnyOutboundHandler) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn route_udp_flow(
     base: &Session,
+    diagnostics: ConnectDiagnostics,
     flow: RouteKey,
     dest: SocksAddr,
     mode: RunMode,
@@ -653,6 +760,8 @@ async fn route_udp_flow(
     proxy: Option<&str>,
 ) -> (RouteKey, CachedRoute) {
     let mut sess = base.clone();
+    sess.network = Network::Udp;
+    sess.connect_diagnostics = diagnostics;
     if let crate::session::SocksAddr::Ip(addr) = &flow.dst_addr {
         sess.resolved_ip = Some(addr.ip());
     }
@@ -675,8 +784,14 @@ async fn route_udp_flow(
     sess.destination = dest.clone();
     sess.inbound_user = flow.inbound_user.clone();
 
+    let route_started = std::time::Instant::now();
     let (outbound_name, rule) =
         route_session(&mut sess, mode, router, default_interface, proxy).await;
+    sess.connect_diagnostics.record(
+        ConnectStageName::RouteSelection,
+        route_started,
+        &Ok(()),
+    );
     let rule = rule.and_then(|rule| router.rule_index(rule));
     let route = CachedRoute {
         mode,
@@ -694,7 +809,7 @@ async fn route_udp_flow(
 #[allow(clippy::too_many_arguments)]
 async fn connect_udp_association(
     handler: AnyOutboundHandler,
-    sess: Session,
+    mut sess: Session,
     resolver: ThreadSafeDNSResolver,
     manager: Arc<Manager>,
     dial_failures: DialFailures,
@@ -704,10 +819,23 @@ async fn connect_udp_association(
     activity: Activity,
 ) {
     debug!("building {} outbound datagram connecting", sess);
-    let outbound = match handler.connect_datagram(&sess, resolver).await {
+    sess.quality_run = manager.proxy_quality().run();
+    sess.record_proxy_attempt(handler.as_ref(), None);
+    let association_started = std::time::Instant::now();
+    let association_result = handler.connect_datagram(&sess, resolver).await;
+    sess.connect_diagnostics.record(
+        ConnectStageName::UdpAssociation,
+        association_started,
+        &association_result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|err| std::io::Error::other(err.to_string())),
+    );
+    let outbound = match association_result {
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
+            let failure = manager.record_failed_connection(&sess, err.to_string());
             let rule = rule
                 .as_ref()
                 .and_then(|(router, index)| router.rule_at(*index));
@@ -716,6 +844,7 @@ async fn connect_udp_association(
                 handler.name(),
                 rule.map(|r| r.matcher()),
                 &err,
+                failure,
             );
             return;
         }
@@ -768,6 +897,7 @@ async fn relay_udp_session<W, R>(
     W: futures::Sink<UdpPacket, Error = std::io::Error> + Unpin + Send + 'static,
     R: futures::Stream<Item = UdpPacket> + Unpin,
 {
+    let mut first_packet_sent = true;
     let mut orig_map: HashMap<SocksAddr, SocksAddr> = HashMap::new();
     // Best-effort fallback for proxy outbounds that do not echo dst_addr as
     // src_addr in responses (e.g. Shadowsocks returns the real upstream IP).
@@ -813,6 +943,14 @@ async fn relay_udp_session<W, R>(
                     // Only a destination we reached counts.
                     Ok(_) => {
                         tracker.upload(len);
+                        if first_packet_sent {
+                            sess.connect_diagnostics.record_event_once(
+                                ConnectStageName::FirstPacketSent,
+                                ConnectStageOutcome::Success,
+                                None,
+                            );
+                            first_packet_sent = false;
+                        }
                         last_orig = Some(orig.clone());
                         if !many_origs {
                             match &sole_orig {
@@ -848,6 +986,7 @@ async fn relay_udp_session<W, R>(
             // remote -> local
             pkt = remote_r.next() => {
                 let Some(mut packet) = pkt else { break };
+                tracker.response_received();
                 tracker.download(packet.data.len());
                 // Replies keep the association alive too: a flow that only
                 // receives (server push, a download over QUIC) is not idle.
@@ -1176,6 +1315,9 @@ struct OutboundHandleKey {
     /// Set when the outbound's associations reach a single destination, so
     /// each destination gets its own.
     destination: Option<SocksAddr>,
+    /// Index of the interface the outbound socket is bound to. Flows routed
+    /// through different interfaces must not share a socket.
+    iface: Option<u32>,
 }
 
 impl OutboundHandleKey {
@@ -1297,6 +1439,16 @@ impl Drop for OutboundHandleMap {
 mod tests {
     use super::*;
 
+    #[test]
+    fn relay_buffer_size_defaults_per_target_and_keeps_explicit() {
+        assert_eq!(relay_buffer_size(None, true), 16 * 1024);
+        assert_eq!(relay_buffer_size(None, false), 64 * 1024);
+        for ios in [true, false] {
+            assert_eq!(relay_buffer_size(Some(32 * 1024), ios), 32 * 1024);
+            assert_eq!(relay_buffer_size(Some(64 * 1024), ios), 64 * 1024);
+        }
+    }
+
     fn src() -> SocketAddr {
         "127.0.0.1:40000".parse().unwrap()
     }
@@ -1306,6 +1458,7 @@ mod tests {
             outbound_name: "proxy".to_owned(),
             src_addr: src(),
             destination: None,
+            iface: None,
         }
     }
 
@@ -1489,6 +1642,12 @@ mod tests {
             let io =
                 crate::proxy::datagram::ChannelDatagram::new(outgoing, incoming);
             let mut handler = crate::proxy::mocks::MockDummyOutboundHandler::new();
+            handler
+                .expect_name()
+                .return_const("test outbound".to_owned());
+            handler
+                .expect_proto()
+                .return_const(crate::proxy::OutboundType::Direct);
             handler.expect_connect_datagram().return_once(|_, _| {
                 Ok(crate::proxy::Connected::new(Box::new(io), "test"))
             });
@@ -1893,6 +2052,7 @@ mod tests {
             outbound_name: "slow".to_owned(),
             src_addr: src(),
             destination: None,
+            iface: None,
         };
 
         for _ in 0..UDP_SESSION_QUEUE * 2 {
@@ -1975,6 +2135,7 @@ mod tests {
                 Default::default(),
                 None,
                 None,
+                None,
             )
             .await,
         );
@@ -2000,15 +2161,15 @@ mod tests {
             None,
             ".".to_owned(),
         )?;
-        let dispatcher = Dispatcher::new(
-            Arc::new(outbounds),
-            Arc::new(router),
+        let dispatcher = Dispatcher::new(DispatcherOptions {
+            outbound_manager: Arc::new(outbounds),
+            router: Arc::new(router),
             resolver,
-            RunMode::Rule,
-            Manager::new(),
-            None,
-            Default::default(),
-        );
+            mode: RunMode::Rule,
+            statistics_manager: Manager::new(),
+            tcp_buffer_size: None,
+            default_interface: Default::default(),
+        });
 
         let (replies, _inbound) = tokio::sync::mpsc::channel(8);
         let (client, packets) = tokio::sync::mpsc::channel(8);
@@ -2067,6 +2228,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn diagnostics_route_respects_modes_and_explicit_proxy()
+    -> anyhow::Result<()> {
+        use crate::app::{dns::MockClashResolver, router::Router};
+
+        let router = Arc::new(Router::new(
+            vec!["MATCH,rule-outbound".parse()?],
+            HashMap::new(),
+            Arc::new(MockClashResolver::new()),
+            None,
+            None,
+            None,
+            String::new(),
+        )?);
+        let default_interface = SharedOutboundInterface::default();
+        let cases = [
+            (RunMode::Rule, None, "rule-outbound", true),
+            (RunMode::Direct, None, "DIRECT", false),
+            (RunMode::Global, None, "GLOBAL", false),
+            (RunMode::Rule, Some("fixed-proxy"), "fixed-proxy", false),
+        ];
+
+        for (mode, proxy, expected_target, expected_rule) in cases {
+            let mut session = Session::default();
+            let (target, rule) = route_session(
+                &mut session,
+                mode,
+                &router,
+                &default_interface,
+                proxy,
+            )
+            .await;
+            assert_eq!(target, expected_target);
+            assert_eq!(rule.is_some(), expected_rule);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn sessions_without_an_interface_get_the_default() -> anyhow::Result<()> {
         use crate::app::{
             dns::MockClashResolver,
@@ -2110,6 +2309,142 @@ mod tests {
         *default.write().await = iface(1);
         assert_eq!(route(None).await, Some(1));
         assert_eq!(route(iface(2)).await, Some(2));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_flows_on_different_interfaces_get_separate_sockets()
+    -> anyhow::Result<()> {
+        use crate::{
+            app::{
+                outbound::manager::{OutboundManager, OutboundManagerOptions},
+                profile::ThreadSafeCacheFile,
+                remote_content_manager::ProxyHealth,
+                router::Router,
+            },
+            config::rule::RuleType,
+            proxy::{datagram::ChannelDatagram, direct},
+        };
+        use tokio::net::UdpSocket;
+
+        use crate::app::dns::{Config, EnhancedResolver};
+        use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+
+        // The loopback interface is named differently across platforms
+        // (lo, lo0, ...), so find it by its loopback address.
+        let loopback = NetworkInterface::show()?
+            .into_iter()
+            .find(|iface| iface.addr.iter().any(|addr| addr.ip().is_loopback()))
+            .map(|iface| iface.name)
+            .ok_or_else(|| anyhow::anyhow!("no loopback interface found"))?;
+        assert!(
+            crate::app::net::get_interface_by_name(&loopback).is_some(),
+            "loopback interface {loopback} was not found by name"
+        );
+        let loopback_param = format!("interface={loopback}");
+        let resolver: ThreadSafeDNSResolver = Arc::new(
+            EnhancedResolver::new(
+                Config::default(),
+                ThreadSafeCacheFile::new("", false),
+                None,
+                Default::default(),
+                None,
+                None,
+                None,
+            )
+            .await,
+        );
+        let outbounds = OutboundManager::new(OutboundManagerOptions {
+            plain_outbounds: vec![Arc::new(direct::Handler::new(PROXY_DIRECT))],
+            groups: vec![],
+            proxy_providers: HashMap::new(),
+            proxy_names: vec![],
+            dns_resolver: resolver.clone(),
+            cache_store: ThreadSafeCacheFile::new("", false),
+            cwd: ".".to_owned(),
+            proxy_health: ProxyHealth::for_test(resolver.clone()),
+            outbound_registry: Default::default(),
+            plugins: Default::default(),
+        })
+        .await?;
+        let a = UdpSocket::bind("127.0.0.1:0").await?;
+        let b = UdpSocket::bind("127.0.0.1:0").await?;
+        let port_a = a.local_addr()?.port().to_string();
+        let port_b = b.local_addr()?.port().to_string();
+        let router = Router::new(
+            vec![
+                RuleType::new(
+                    "DST-PORT",
+                    &port_a,
+                    PROXY_DIRECT,
+                    Some(vec![loopback_param.as_str()]),
+                )?,
+                RuleType::new(
+                    "DST-PORT",
+                    &port_b,
+                    PROXY_DIRECT,
+                    Some(vec!["interface=no-such-if0"]),
+                )?,
+            ],
+            HashMap::new(),
+            resolver.clone(),
+            None,
+            None,
+            None,
+            ".".to_owned(),
+        )?;
+        let dispatcher = Dispatcher::new(DispatcherOptions {
+            outbound_manager: Arc::new(outbounds),
+            router: Arc::new(router),
+            resolver,
+            mode: RunMode::Rule,
+            statistics_manager: Manager::new(),
+            tcp_buffer_size: None,
+            default_interface: Default::default(),
+        });
+        let (replies, _inbound) = tokio::sync::mpsc::channel(8);
+        let (client, packets) = tokio::sync::mpsc::channel(8);
+        let _close = dispatcher
+            .dispatch_datagram(
+                Session {
+                    network: crate::session::Network::Udp,
+                    ..Default::default()
+                },
+                Box::new(ChannelDatagram::new(replies, packets)),
+            )
+            .await;
+
+        // Both flows come from one client socket and use the same outbound,
+        // but their rules select different interfaces (the second one is
+        // unknown, so it falls back to the default interface). Each needs its
+        // own outbound socket, which the destinations see as different source
+        // ports.
+        let mut buf = [0; 64];
+        client
+            .send(UdpPacket::new(
+                b"to a".to_vec(),
+                src().into(),
+                a.local_addr()?.into(),
+            ))
+            .await?;
+        let (_, from_a) =
+            tokio::time::timeout(Duration::from_secs(3), a.recv_from(&mut buf))
+                .await??;
+        client
+            .send(UdpPacket::new(
+                b"to b".to_vec(),
+                src().into(),
+                b.local_addr()?.into(),
+            ))
+            .await?;
+        let (_, from_b) =
+            tokio::time::timeout(Duration::from_secs(3), b.recv_from(&mut buf))
+                .await??;
+        assert_ne!(
+            from_a.port(),
+            from_b.port(),
+            "flows routed through different interfaces shared an outbound socket"
+        );
         Ok(())
     }
 

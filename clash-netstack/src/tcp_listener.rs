@@ -1,10 +1,14 @@
 use crate::{
-    Packet, device::NetstackDevice, kick::StackKick, packet::IpPacket,
-    ring_buffer::LockFreeRingBuffer, tcp_close_state::TcpCloseState,
+    Packet,
+    device::NetstackDevice,
+    kick::StackKick,
+    log_shim::{error, trace, warn},
+    packet::IpPacket,
+    ring_buffer::LockFreeRingBuffer,
+    tcp_close_state::TcpCloseState,
     tcp_stream::TcpStream,
 };
 use futures::task::AtomicWaker;
-use log::{error, trace, warn};
 use smoltcp::{
     iface::Interface,
     socket::tcp,
@@ -18,7 +22,14 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-const DEFAULT_TCP_BUFFER_SIZE: usize = 256 * 1024; // 256 KiB
+// Each local TCP flow has two smoltcp buffers and two application rings.
+// Keep the extension's budget bounded without shrinking the desktop window,
+// while allowing desktop hosts to tune it via CLASH_RS_NETSTACK_TCP_BUFFER_BYTES.
+const DEFAULT_TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") {
+    64 * 1024
+} else {
+    256 * 1024
+};
 const MIN_TCP_BUFFER_SIZE: usize = 16 * 1024; // 16 KiB
 // Cap at the default so the env override can only reduce per-SYN allocation.
 const MAX_TCP_BUFFER_SIZE: usize = DEFAULT_TCP_BUFFER_SIZE;
@@ -37,7 +48,6 @@ fn tcp_buffer_size() -> usize {
         parse_tcp_buffer_size(env.as_deref(), DEFAULT_TCP_BUFFER_SIZE)
     })
 }
-
 /// How long a new socket may wait in Listen for its SYN to be processed.
 const LISTEN_GRACE: Duration = Duration::from_secs(10);
 /// How often the stack still polls while waiting for room in a full
@@ -652,7 +662,7 @@ impl TcpListener {
                         // remaining data from send_buffer into smoltcp's TX
                         // buffer, then initiate a graceful FIN.  We must NOT
                         // remove the socket immediately — doing so discards all
-                        // data still queued in smoltcp's TX ring (up to 256 KB)
+                        // data still queued in smoltcp's TX ring
                         // and causes the "last ~512 KB missing" stall.
                         let buf = &socket_control.send_buffer;
                         while socket.can_send() && !buf.is_empty() {

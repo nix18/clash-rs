@@ -224,6 +224,7 @@ dns:
                 Default::default(),
                 None,
                 None,
+                None,
             )
             .await,
         );
@@ -686,6 +687,7 @@ async fn test_proxy_server_nameserver_initialization() {
         Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         None,
         None,
+        None,
     )
     .await;
 
@@ -742,6 +744,7 @@ async fn test_proxy_server_nameserver_without_config() {
         cache_store,
         None,
         Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        None,
         None,
         None,
     )
@@ -840,9 +843,16 @@ async fn test_proxy_server_domains_populated_from_outbounds() {
         ("proxy-ip", "1.2.3.4"),
     ]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     assert!(resolver.proxy_resolver.is_some());
     let domains = resolver.proxy_server_domains.as_ref().expect(
@@ -868,9 +878,16 @@ async fn test_proxy_server_domain_resolved_via_proxy_nameserver() {
     // Register "one.one.one.one" as a proxy server domain.
     let outbounds = make_outbound_registry(&[("cf-proxy", "one.one.one.one")]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     // Sanity: the trie was built
     assert!(resolver.proxy_server_domains.is_some());
@@ -913,9 +930,16 @@ async fn test_proxy_server_domains_tracked_without_proxy_nameserver() {
     config.proxy_server_nameserver = None;
     let outbounds = make_outbound_registry(&[("proxy", "proxy.example.com")]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     assert!(resolver.is_proxy_server_domain("proxy.example.com"));
     assert!(!resolver.is_proxy_server_domain("target.example.com"));
@@ -939,9 +963,16 @@ async fn test_proxy_server_domain_never_uses_fake_ip() {
     config.ipv6 = true;
     let outbounds = make_outbound_registry(&[("proxy", "Proxy.Example.COM.")]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     assert!(resolver.fake_ip_enabled());
     assert!(resolver.fake_dns_for("proxy.example.com").is_none());
@@ -995,9 +1026,16 @@ async fn test_fake_ip_lookup_skipped_for_proxy_server_domain() {
     };
     let outbounds = make_outbound_registry(&[("proxy", "proxy.example.com")]);
 
-    let resolver =
-        EnhancedResolver::new(config, cache_store, None, outbounds, None, None)
-            .await;
+    let resolver = EnhancedResolver::new(
+        config,
+        cache_store,
+        None,
+        outbounds,
+        None,
+        None,
+        None,
+    )
+    .await;
 
     let result = tokio::time::timeout(
         Duration::from_millis(500),
@@ -1078,6 +1116,7 @@ async fn internal_lookups_get_hosts_entries() -> anyhow::Result<()> {
             ThreadSafeCacheFile::new("", false),
             None,
             Default::default(),
+            None,
             None,
             None,
         )
@@ -1446,6 +1485,7 @@ async fn test_nameserver_policy_without_fallback_matches_policy() {
         cache_store,
         None,
         Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        None,
         None,
         None,
     )
@@ -1910,5 +1950,164 @@ async fn fallback_filter_rules_pick_the_servers() -> anyhow::Result<()> {
 
     assert!(r.fallback_filter.uses_rule_set("trusted"));
     assert!(!r.fallback_filter.uses_rule_set("other"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_resolves_outbounds_when_nameservers_use_a_proxy()
+-> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let cache_path = temp_dir.path().join("cache.db");
+    let build = |main_proxy: Option<&str>, net: DNSNetMode| {
+        let (mut config, _) = make_proxy_nameserver_config();
+        config.proxy_server_nameserver = None;
+        config.nameserver_policy = vec![crate::app::dns::config::NameServerPolicy {
+            matcher: crate::app::dns::config::PolicyMatcher::Domains(vec![
+                "corp.example".to_owned(),
+            ]),
+            nameservers: config.default_nameserver.clone(),
+        }];
+        config.default_nameserver[0].proxy = Some("auto".to_owned());
+        config.nameserver[0].proxy = main_proxy.map(str::to_owned);
+        config.nameserver[0].net = net;
+        EnhancedResolver::new(
+            config,
+            crate::app::profile::ThreadSafeCacheFile::new(
+                &cache_path.to_string_lossy(),
+                false,
+            ),
+            None,
+            Default::default(),
+            None,
+            None,
+            None,
+        )
+    };
+
+    use crate::dns::ClashResolver;
+    let direct = build(None, DNSNetMode::Udp).await;
+    assert!(direct.provider_resolver().is_none());
+    // DHCP clients ignore `#proxy`.
+    let dhcp = build(Some("auto"), DNSNetMode::Dhcp).await;
+    assert!(dhcp.provider_resolver().is_none());
+
+    let proxied = build(Some("auto"), DNSNetMode::Udp).await;
+    assert!(proxied.provider_resolver().is_some());
+    assert!(proxied.proxy_resolver.is_none());
+    let bootstrap = proxied
+        .provider_resolver
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no resolver for outbounds"))?;
+    let clients = format!("{:?}", bootstrap.main);
+    assert!(clients.contains("114.114.114.114"), "{clients}");
+    assert!(clients.contains(r#"proxy: "DIRECT""#), "{clients}");
+    assert_eq!(bootstrap.policy.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn providers_keep_the_main_resolver_without_proxied_nameservers()
+-> anyhow::Result<()> {
+    use crate::dns::ClashResolver;
+    let temp_dir = tempfile::tempdir()?;
+    let (config, _) = make_proxy_nameserver_config();
+    let resolver = EnhancedResolver::new(
+        config,
+        crate::app::profile::ThreadSafeCacheFile::new(
+            &temp_dir.path().join("cache.db").to_string_lossy(),
+            false,
+        ),
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(resolver.proxy_server_resolver().is_some());
+    assert!(resolver.provider_resolver().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_dns_counts_cache_hits_and_fallback() -> anyhow::Result<()> {
+    use crate::app::events::EventPublisher;
+    use std::sync::atomic::Ordering;
+
+    let main = FakeUpstream::answer(Ipv4Addr::new(192, 0, 2, 1), 0);
+    let fallback_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let fallback = FakeUpstream::answer(fallback_ip, 0);
+    let mut resolver = EnhancedResolver::with_main(vec![main.clone()]);
+    resolver.lru_cache =
+        Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+    resolver.fallback = Some(vec![fallback.clone()]);
+    resolver.fallback_filter = FallbackFilter(vec![FallbackRule {
+        matcher: FallbackMatcher::Domains(DomainFilter::new(vec!["fallback.test"])),
+        fallback: true,
+    }]);
+    let events = EventPublisher::default();
+    resolver.events = Some(events.clone());
+
+    let stats = || {
+        resolver
+            .statistics()
+            .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))
+    };
+    assert_eq!(stats()?.cache_hit_rate(), 0.0);
+    assert_eq!(stats()?.upstream_duration_ms_average(), None);
+    let query = a_query("fallback.test.");
+    for _ in 0..2 {
+        let reply = resolver.exchange(&query).await?;
+        assert_eq!(
+            EnhancedResolver::ip_list_of_message(&reply),
+            [net::IpAddr::V4(fallback_ip)]
+        );
+    }
+
+    let stats = stats()?;
+    assert_eq!(stats.queries, 2);
+    assert_eq!(stats.cache_hits, 1);
+    assert_eq!(stats.cache_hit_rate(), 0.5);
+    assert_eq!(stats.upstream_queries, 1);
+    assert!(stats.upstream_duration_ms_average().is_some());
+    assert_eq!(stats.fallback_queries, 1);
+    assert_eq!(stats.failures, 0);
+    assert_eq!(main.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fallback.calls.load(Ordering::SeqCst), 1);
+    let (history, _) = events.reader().replay_after(0);
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].event_type, "dns.fallback_used");
+    assert_eq!(history[0].data["reason"], "fallback_filter");
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_dns_counts_both_failure_paths() -> anyhow::Result<()> {
+    use crate::app::events::EventPublisher;
+
+    let mut resolver = EnhancedResolver::with_main(vec![FakeUpstream::rcode(
+        op::ResponseCode::ServFail,
+        0,
+    )]);
+    let events = EventPublisher::default();
+    resolver.events = Some(events.clone());
+    let query = a_query("failed.test.");
+    let reply = resolver.exchange(&query).await?;
+    assert_eq!(reply.metadata.response_code, op::ResponseCode::ServFail);
+
+    resolver.main = vec![Arc::new(FakeUpstream::new(None, 0))];
+    assert!(resolver.exchange(&query).await.is_err());
+
+    let stats = resolver
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    assert_eq!(stats.queries, 2);
+    assert_eq!(stats.upstream_queries, 2);
+    assert_eq!(stats.failures, 2);
+    assert_eq!(stats.cache_hits, 0);
+    let (history, _) = events.reader().replay_after(0);
+    assert_eq!(history.len(), 1, "repeated failures share a rate limit");
+    assert_eq!(history[0].event_type, "dns.query_failed");
+    assert_eq!(history[0].data["reason"], "server_failure");
     Ok(())
 }

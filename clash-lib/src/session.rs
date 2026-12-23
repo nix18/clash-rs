@@ -9,6 +9,8 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
+    sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -373,8 +375,12 @@ impl TryFrom<SocksAddr> for SocketAddr {
     }
 }
 
-#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug, Serialize)]
+#[derive(
+    PartialEq, Eq, Hash, Clone, Copy, Debug, Default, Serialize, serde::Deserialize,
+)]
+#[serde(rename_all(deserialize = "lowercase"))]
 pub enum Network {
+    #[default]
     Tcp,
     Udp,
 }
@@ -498,6 +504,294 @@ pub struct Session {
     /// Set by the router when a rule needs it.
     #[serde(skip)]
     pub process: Option<std::sync::Arc<ProcessInfo>>,
+    /// Shared timing data for one proxied connection.
+    #[serde(skip)]
+    pub connect_diagnostics: ConnectDiagnostics,
+    /// Proxy handlers actually entered while dialing this session.
+    #[serde(skip)]
+    pub(crate) attempted_proxies: AttemptedProxies,
+    /// The quality statistics run current when the dial started.
+    #[serde(skip)]
+    pub(crate) quality_run: u64,
+}
+
+pub(crate) type AttemptedProxies = Arc<Mutex<Vec<ProxyRef>>>;
+
+/// A proxy as told apart in statistics: names are only unique per provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyRef {
+    /// Stable across restarts and reloads.
+    pub id: uuid::Uuid,
+    pub name: String,
+    /// The proxy provider it came from; `None` for the config's own proxies.
+    pub provider: Option<String>,
+    pub proto: crate::proxy::OutboundType,
+}
+
+impl ProxyRef {
+    pub fn new(
+        name: &str,
+        provider: Option<&str>,
+        proto: crate::proxy::OutboundType,
+    ) -> Self {
+        let key = format!("{}\0{name}", provider.unwrap_or_default());
+        Self {
+            id: uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, key.as_bytes()),
+            name: name.to_owned(),
+            provider: provider.map(str::to_owned),
+            proto,
+        }
+    }
+}
+
+impl Session {
+    pub(crate) fn record_proxy_attempt(
+        &self,
+        proxy: &dyn crate::proxy::OutboundHandler,
+        provider: Option<&str>,
+    ) {
+        let mut attempted = self
+            .attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !attempted
+            .iter()
+            .any(|p| p.name == proxy.name() && p.provider.as_deref() == provider)
+        {
+            attempted.push(ProxyRef::new(proxy.name(), provider, proxy.proto()));
+        }
+    }
+
+    /// The attempts that make up `chain`. A name tried more than once, as
+    /// after a retry, is the last attempt with it, since that one connected.
+    pub(crate) fn proxies_in_chain(&self, chain: &[String]) -> Vec<ProxyRef> {
+        let attempted = self
+            .attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        chain
+            .iter()
+            .filter_map(|name| attempted.iter().rev().find(|p| &p.name == name))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn attempted_proxies(&self) -> Vec<ProxyRef> {
+        self.attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectStage {
+    pub name: ConnectStageName,
+    pub offset_ms: f64,
+    pub duration_ms: f64,
+    pub outcome: ConnectStageOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectStageName {
+    InboundAccepted,
+    InboundHandshake,
+    InboundReceived,
+    TargetResolution,
+    RouteSelection,
+    OutboundConnect,
+    DestinationDns,
+    TcpConnect,
+    ProxyHandshake,
+    ProxyTransport,
+    InboundDatagramReceived,
+    DestinationResolution,
+    UdpAssociation,
+    FirstPacketSent,
+    FirstResponseReceived,
+    ConnectionFailed,
+    ConnectionClosed,
+    ConnectionEnded,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectStageOutcome {
+    Success,
+    Failure,
+    Closed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectDiagnostics(Arc<Mutex<DiagnosticState>>);
+
+#[derive(Debug)]
+struct DiagnosticState {
+    started: Instant,
+    stages: Vec<ConnectStage>,
+}
+
+impl DiagnosticState {
+    const MAX_STAGES: usize = 64;
+
+    fn push_stage(&mut self, stage: ConnectStage) {
+        if self.stages.len() == Self::MAX_STAGES {
+            let index = self
+                .stages
+                .iter()
+                .position(|stage| {
+                    !matches!(
+                        stage.name,
+                        ConnectStageName::InboundReceived
+                            | ConnectStageName::InboundDatagramReceived
+                            | ConnectStageName::InboundAccepted
+                            | ConnectStageName::RouteSelection
+                            | ConnectStageName::FirstPacketSent
+                            | ConnectStageName::FirstResponseReceived
+                    )
+                })
+                .unwrap_or(0);
+            self.stages.remove(index);
+        }
+        self.stages.push(stage);
+    }
+}
+
+impl Default for ConnectDiagnostics {
+    fn default() -> Self {
+        Self::with_start(Instant::now())
+    }
+}
+
+impl ConnectDiagnostics {
+    pub fn with_start(started: Instant) -> Self {
+        Self(Arc::new(Mutex::new(DiagnosticState {
+            started,
+            stages: Vec::new(),
+        })))
+    }
+
+    pub fn record(
+        &self,
+        name: ConnectStageName,
+        started: Instant,
+        result: &std::io::Result<()>,
+    ) {
+        let (outcome, error) = match result {
+            Ok(()) => (ConnectStageOutcome::Success, None),
+            Err(err) => (ConnectStageOutcome::Failure, Some(err.to_string())),
+        };
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let duration = started.elapsed();
+        let offset = state.started.elapsed().saturating_sub(duration);
+        state.push_stage(ConnectStage {
+            name,
+            offset_ms: offset.as_secs_f64() * 1_000.0,
+            duration_ms: duration.as_secs_f64() * 1_000.0,
+            outcome,
+            error,
+        });
+    }
+
+    pub fn snapshot(&self) -> Vec<ConnectStage> {
+        self.with_stages(<[ConnectStage]>::to_vec)
+    }
+
+    /// Reads the stages without copying them.
+    pub fn with_stages<R>(&self, read: impl FnOnce(&[ConnectStage]) -> R) -> R {
+        read(
+            &self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stages,
+        )
+    }
+
+    pub fn fork(&self) -> Self {
+        let state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self(Arc::new(Mutex::new(DiagnosticState {
+            started: state.started,
+            stages: state.stages.clone(),
+        })))
+    }
+
+    pub fn record_event(
+        &self,
+        name: ConnectStageName,
+        outcome: ConnectStageOutcome,
+        error: Option<String>,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let offset = state.started.elapsed();
+        state.push_stage(ConnectStage {
+            name,
+            offset_ms: offset.as_secs_f64() * 1_000.0,
+            duration_ms: 0.0,
+            outcome,
+            error,
+        });
+    }
+
+    pub fn record_event_at(
+        &self,
+        name: ConnectStageName,
+        at: Instant,
+        outcome: ConnectStageOutcome,
+        error: Option<String>,
+    ) {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let offset = at.saturating_duration_since(state.started);
+        state.push_stage(ConnectStage {
+            name,
+            offset_ms: offset.as_secs_f64() * 1_000.0,
+            duration_ms: 0.0,
+            outcome,
+            error,
+        });
+    }
+
+    /// Returns the offset in ms when this recorded the event, `None` when it
+    /// was already there.
+    pub fn record_event_once(
+        &self,
+        name: ConnectStageName,
+        outcome: ConnectStageOutcome,
+        error: Option<String>,
+    ) -> Option<f64> {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stages.iter().any(|stage| stage.name == name) {
+            return None;
+        }
+        let offset_ms = state.started.elapsed().as_secs_f64() * 1_000.0;
+        state.push_stage(ConnectStage {
+            name,
+            offset_ms,
+            duration_ms: 0.0,
+            outcome,
+            error,
+        });
+        Some(offset_ms)
+    }
 }
 
 impl Session {
@@ -554,6 +848,9 @@ impl Default for Session {
             asn_number: None,
             inbound_user: None,
             process: None,
+            connect_diagnostics: ConnectDiagnostics::default(),
+            attempted_proxies: Default::default(),
+            quality_run: 0,
         }
     }
 }
@@ -611,6 +908,52 @@ fn insuff_bytes() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retried_name_counts_its_last_attempt() {
+        let attempt = |name: &str, provider: &str| {
+            ProxyRef::new(
+                name,
+                Some(provider),
+                crate::proxy::OutboundType::Shadowsocks,
+            )
+        };
+        let sess = Session::default();
+        sess.attempted_proxies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend([
+                attempt("hk", "a"),
+                attempt("other", "a"),
+                attempt("hk", "b"),
+            ]);
+        assert_eq!(
+            sess.proxies_in_chain(&["hk".to_owned()]),
+            [attempt("hk", "b")]
+        );
+    }
+
+    #[test]
+    fn stage_cap_keeps_the_first_packet_and_response() {
+        let diagnostics = ConnectDiagnostics::default();
+        for name in [
+            ConnectStageName::FirstPacketSent,
+            ConnectStageName::FirstResponseReceived,
+        ] {
+            diagnostics.record_event(name, ConnectStageOutcome::Success, None);
+        }
+        for _ in 0..DiagnosticState::MAX_STAGES {
+            diagnostics.record_event(
+                ConnectStageName::DestinationDns,
+                ConnectStageOutcome::Success,
+                None,
+            );
+        }
+        let stages = diagnostics.snapshot();
+        assert_eq!(stages.len(), DiagnosticState::MAX_STAGES);
+        assert_eq!(stages[0].name, ConnectStageName::FirstPacketSent);
+        assert_eq!(stages[1].name, ConnectStageName::FirstResponseReceived);
+    }
 
     #[test]
     fn peek_read_domain_missing_port_is_err() {

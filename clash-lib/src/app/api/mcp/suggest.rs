@@ -158,6 +158,7 @@ pub fn rule_line(c: &Cluster, target: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::dispatcher::FailureClass;
     use chrono::Utc;
 
     fn fail(host: &str, outbound: &str) -> DialFailure {
@@ -170,6 +171,7 @@ mod tests {
             rule: "Match".into(),
             rule_payload: String::new(),
             error: "connection reset".into(),
+            failure: FailureClass::from_stages(&[], "connection reset"),
         }
     }
 
@@ -213,6 +215,8 @@ mod tests {
             upload_total: 1,
             download_total: 0,
             start_time: Utc::now(),
+            closed_at: Utc::now(),
+            connect_duration_ms: 0.0,
             proxy_chain: chain.iter().map(|name| name.to_string()).collect(),
             rule: "Match".into(),
             rule_payload: String::new(),
@@ -223,6 +227,8 @@ mod tests {
             inbound: String::new(),
             country: None,
             asn: None,
+            timings: Default::default(),
+            connect_trace: Default::default(),
         };
         let outbound = |chain: &[&str]| {
             let c = cluster(

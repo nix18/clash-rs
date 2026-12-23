@@ -144,7 +144,7 @@ impl ProxyStream for AnyStream {
 /// Streams with a transform/mux above the socket: inherit `None`.
 impl ProxyStream for tokio::io::DuplexStream {}
 #[cfg(feature = "tun")]
-impl ProxyStream for watfaq_netstack::TcpStream {}
+impl ProxyStream for oxi_tun::TcpStream {}
 impl<R, W> ProxyStream for tokio::io::Join<R, W>
 where
     R: AsyncRead + Send + Sync + Unpin,
@@ -225,7 +225,7 @@ impl<T> Connected<T> {
 pub type ConnectedStream = Connected<AnyStream>;
 pub type ConnectedDatagram = Connected<AnyDatagram>;
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboundType {
     Shadowsocks,
     Vmess,
@@ -253,6 +253,20 @@ pub enum OutboundType {
 
     Direct,
     Reject,
+}
+
+impl OutboundType {
+    pub fn is_group(self) -> bool {
+        matches!(
+            self,
+            Self::UrlTest
+                | Self::Selector
+                | Self::Relay
+                | Self::LoadBalance
+                | Self::Smart
+                | Self::Fallback
+        )
+    }
 }
 
 impl Display for OutboundType {

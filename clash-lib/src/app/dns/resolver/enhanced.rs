@@ -6,7 +6,7 @@ use crate::{
     },
     common::{domain_name::normalize_domain, singleflight::SingleFlight, trie},
     dns::{
-        ClashResolver, ResolverKind, RuleSets, ThreadSafeDNSClient,
+        ClashResolver, ResolverKind, ResolverStats, RuleSets, ThreadSafeDNSClient,
         ThreadSafeDNSResolver,
         fakeip::FakeDns,
         filters::{Decision, FallbackFilter, PendingMmdb},
@@ -17,6 +17,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use hickory_proto::{op, rr};
+use portable_atomic::AtomicU64;
 use rand::seq::IteratorRandom;
 use std::{
     net,
@@ -53,6 +54,7 @@ impl ResponseCacheState {
 type LookupResult =
     Result<Vec<net::IpAddr>, Arc<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Clone)]
 enum Policy {
     /// Adjacent domain entries share a trie, so the most specific one applies.
     Domains(trie::StringTrie<Vec<ThreadSafeDNSClient>>),
@@ -85,6 +87,8 @@ enum ResolvedHost<'a> {
 }
 
 pub struct EnhancedResolver {
+    stats: ResolverCounters,
+    events: Option<crate::app::events::EventPublisher>,
     ipv6: Arc<AtomicBool>,
     /// Shared with `proxy_resolver`
     hosts: Option<Arc<trie::StringTrie<HostValue>>>,
@@ -102,6 +106,10 @@ pub struct EnhancedResolver {
 
     /// Asks `proxy-server-nameserver`.
     proxy_resolver: Option<Arc<EnhancedResolver>>,
+    /// Set if a main, fallback or policy nameserver dials through a proxy:
+    /// `policy` and, in place of `main` and `fallback`,
+    /// `proxy-server-nameserver` or else `default-nameserver`.
+    provider_resolver: Option<Arc<EnhancedResolver>>,
     /// Upstream proxy names must bypass fake-IP resolution.
     proxy_server_domains: Option<trie::StringTrie<bool>>,
 
@@ -114,7 +122,45 @@ pub struct EnhancedResolver {
     bootstrap: Option<Arc<EnhancedResolver>>,
 }
 
+#[derive(Default)]
+struct ResolverCounters {
+    queries: AtomicU64,
+    cache_hits: AtomicU64,
+    upstream_queries: AtomicU64,
+    failures: AtomicU64,
+    fallback_queries: AtomicU64,
+    upstream_duration_us_total: AtomicU64,
+}
+
 impl EnhancedResolver {
+    /// At most one `event_type` event every 5 seconds.
+    fn publish_rate_limited(
+        &self,
+        event_type: &'static str,
+        severity: crate::app::events::EventSeverity,
+        reason: &'static str,
+    ) {
+        if let Some(events) = &self.events {
+            events.publish_rate_limited(
+                event_type,
+                Duration::from_secs(5),
+                event_type,
+                severity,
+                "dns",
+                serde_json::json!({ "reason": reason }),
+            );
+        }
+    }
+
+    fn note_fallback(
+        &self,
+        severity: crate::app::events::EventSeverity,
+        reason: &'static str,
+    ) {
+        self.stats.fallback_queries.fetch_add(1, Relaxed);
+        self.publish_rate_limited("dns.fallback_used", severity, reason);
+    }
+
     #[instrument(skip(message), level = "trace")]
     pub async fn batch_exchange(
         clients: &Vec<ThreadSafeDNSClient>,
@@ -280,6 +326,7 @@ impl EnhancedResolver {
             .queries
             .first()
             .ok_or_else(|| anyhow!("invalid query"))?;
+        self.stats.queries.fetch_add(1, Relaxed);
 
         trace!(q = q.to_string(), "start");
 
@@ -289,6 +336,7 @@ impl EnhancedResolver {
             if let Some(Ok(cached)) = guard.entries.get(q, Instant::now()).map(|c| {
                 c.inspect_err(|x| warn!("failed to get cached message: {}", x))
             }) {
+                self.stats.cache_hits.fetch_add(1, Relaxed);
                 trace!(
                     q = q.to_string(),
                     "cache hit for DNS query, returning cached response",
@@ -303,6 +351,7 @@ impl EnhancedResolver {
         };
 
         trace!(q = q.to_string(), "querying resolver");
+        let upstream_started = Instant::now();
         let res =
             self.exchange_no_cache(message, cache_generation)
                 .await
@@ -313,6 +362,24 @@ impl EnhancedResolver {
                     }
                     r
                 });
+        self.stats.upstream_duration_us_total.fetch_add(
+            upstream_started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            Relaxed,
+        );
+        self.stats.upstream_queries.fetch_add(1, Relaxed);
+        let failed = res.as_ref().map_or(true, is_server_failure);
+        if failed {
+            self.stats.failures.fetch_add(1, Relaxed);
+            self.publish_rate_limited(
+                "dns.query_failed",
+                crate::app::events::EventSeverity::Warning,
+                if res.is_err() {
+                    "resolver_error"
+                } else {
+                    "server_failure"
+                },
+            );
+        }
         trace!(q = q.to_string(), "query completed");
         res
     }
@@ -468,6 +535,10 @@ impl EnhancedResolver {
         match self.fallback_decision(&domain, None) {
             Decision::Nameserver => return main_query.await,
             Decision::Fallback => {
+                self.note_fallback(
+                    crate::app::events::EventSeverity::Info,
+                    "fallback_filter",
+                );
                 return EnhancedResolver::batch_exchange(fallback, message).await;
             }
             Decision::NeedIp => {}
@@ -489,6 +560,10 @@ impl EnhancedResolver {
                 }
             }
         };
+        let main_reason = match &main_result {
+            Ok(_) => "main_answer_rejected",
+            Err(_) => "main_answer_unavailable",
+        };
 
         if let Ok(main_result) = main_result {
             let ip_list = EnhancedResolver::ip_list_of_message(&main_result);
@@ -500,8 +575,20 @@ impl EnhancedResolver {
         }
 
         match fallback_result {
-            Some(r) => r,
-            None => fallback_query.await,
+            Some(r) => {
+                self.note_fallback(
+                    crate::app::events::EventSeverity::Info,
+                    main_reason,
+                );
+                r
+            }
+            None => {
+                self.note_fallback(
+                    crate::app::events::EventSeverity::Warning,
+                    main_reason,
+                );
+                fallback_query.await
+            }
         }
     }
 
@@ -582,6 +669,21 @@ impl EnhancedResolver {
 
 #[async_trait]
 impl ClashResolver for EnhancedResolver {
+    fn statistics(&self) -> Option<ResolverStats> {
+        use Relaxed;
+        Some(ResolverStats {
+            queries: self.stats.queries.load(Relaxed),
+            cache_hits: self.stats.cache_hits.load(Relaxed),
+            upstream_queries: self.stats.upstream_queries.load(Relaxed),
+            failures: self.stats.failures.load(Relaxed),
+            fallback_queries: self.stats.fallback_queries.load(Relaxed),
+            upstream_duration_us_total: self
+                .stats
+                .upstream_duration_us_total
+                .load(Relaxed),
+        })
+    }
+
     #[instrument(skip(self), level = "trace")]
     async fn resolve(
         &self,
@@ -746,6 +848,10 @@ impl ClashResolver for EnhancedResolver {
         Some(self.proxy_resolver.clone()?)
     }
 
+    fn provider_resolver(&self) -> Option<ThreadSafeDNSResolver> {
+        Some(self.provider_resolver.clone()?)
+    }
+
     /// Clear DNS caches under memory pressure.
     /// - reverse_lookup_cache: cleared immediately (Arc<RwLock<LruCache>>)
     /// - lru_cache: ResponseCache replaced with a clean instance.
@@ -760,7 +866,10 @@ impl ClashResolver for EnhancedResolver {
             trace!("reverse_lookup_cache cleared due to memory pressure");
         }
         self.clear_answers();
-        if let Some(resolver) = &self.proxy_resolver {
+        for resolver in [&self.proxy_resolver, &self.provider_resolver]
+            .into_iter()
+            .flatten()
+        {
             resolver.clear_answers();
         }
     }
@@ -771,6 +880,9 @@ impl ClashResolver for EnhancedResolver {
         }) || self.fallback_filter.uses_rule_set(name)
         {
             self.clear_answers();
+            if let Some(resolver) = &self.provider_resolver {
+                resolver.clear_answers();
+            }
         }
     }
 

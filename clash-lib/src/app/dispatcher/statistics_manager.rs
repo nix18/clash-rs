@@ -17,7 +17,13 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::warn;
 
-use crate::{app::dns::ThreadSafeDNSResolver, session::Session};
+use super::proxy_quality::ProxyQualityStats;
+use crate::{
+    app::dns::ThreadSafeDNSResolver,
+    session::{
+        ConnectStage, ConnectStageName, ConnectStageOutcome, ProxyRef, Session,
+    },
+};
 
 /// Memory limit mode for the manager.
 /// When memory exceeds the limit, connections are closed to reduce memory
@@ -71,6 +77,9 @@ pub struct TrackerInfo {
     pub rule: String,
     #[serde(rename = "rulePayload")]
     pub rule_payload: String,
+    /// Filled in snapshots only.
+    #[serde(flatten)]
+    pub timings: ConnectionTimings,
 
     #[serde(skip)]
     pub session_holder: Session,
@@ -82,13 +91,73 @@ pub struct TrackerInfo {
     pub user_upload: AtomicU64,
     #[serde(skip)]
     pub user_download: AtomicU64,
+    #[serde(skip)]
+    pub(crate) last_activity: AtomicU64,
+    /// The proxies of `proxy_chain`, as told apart in quality statistics.
+    #[serde(skip)]
+    pub(crate) quality_proxies: Vec<ProxyRef>,
+}
+
+/// Key durations of a connection, so lists can be sorted without fetching
+/// each timeline.
+#[derive(Serialize, Clone, Copy, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionTimings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_duration_ms: Option<f64>,
+    /// Outbound connect, or UDP association.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbound_connect_ms: Option<f64>,
+    /// Since the connection was accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_response_ms: Option<f64>,
+}
+
+impl ConnectionTimings {
+    pub fn from_stages(stages: &[ConnectStage]) -> Self {
+        let stage = |names: &[ConnectStageName]| {
+            stages.iter().find(|stage| names.contains(&stage.name))
+        };
+        Self {
+            route_duration_ms: stage(&[ConnectStageName::RouteSelection])
+                .map(|s| s.duration_ms),
+            outbound_connect_ms: stage(&[
+                ConnectStageName::OutboundConnect,
+                ConnectStageName::UdpAssociation,
+            ])
+            .map(|s| s.duration_ms),
+            first_response_ms: stage(&[ConnectStageName::FirstResponseReceived])
+                .map(|s| s.offset_ms),
+        }
+    }
 }
 
 impl TrackerInfo {
+    fn touch(&self, mgr: &Manager) {
+        if mgr.live_admission_limit.is_some() {
+            let tick = mgr.activity_tick.load(Ordering::Relaxed);
+            if self.last_activity.load(Ordering::Relaxed) < tick {
+                self.last_activity.fetch_max(tick, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn eviction_key(&self, tick: u64) -> (bool, bool, u64, u64) {
+        let last = self.last_activity.load(Ordering::Relaxed);
+        let recent = tick.saturating_sub(last) < 5;
+        let tcp = self.session_holder.network != crate::session::Network::Udp;
+        let bytes = self
+            .upload_total
+            .load(Ordering::Relaxed)
+            .saturating_add(self.download_total.load(Ordering::Relaxed));
+        (recent, tcp, last, bytes)
+    }
+
     pub fn account_download(&self, mgr: &Manager, n: usize) {
         if n == 0 {
             return;
         }
+        self.touch(mgr);
         mgr.push_downloaded(n);
         self.download_total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -102,6 +171,7 @@ impl TrackerInfo {
         if n == 0 {
             return;
         }
+        self.touch(mgr);
         mgr.push_uploaded(n);
         self.upload_total
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -119,6 +189,118 @@ pub struct Snapshot {
     upload_total: u64,
     connections: Vec<TrackerInfo>,
     memory: usize,
+    recent_failures: Vec<FailedConnection>,
+    recent_closed: Vec<ClosedFlowInfo>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedConnection {
+    pub id: uuid::Uuid,
+    pub recorded_at: chrono::DateTime<Utc>,
+    pub host: String,
+    pub inbound: String,
+    pub source: String,
+    pub network: String,
+    #[serde(rename = "connectDurationMs")]
+    pub connect_duration_ms: f64,
+    #[serde(skip)]
+    pub stages: Arc<[crate::session::ConnectStage]>,
+    pub error: String,
+    #[serde(flatten)]
+    pub failure: FailureClass,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCategory {
+    Dns,
+    Route,
+    OutboundConnect,
+    ProxyHandshake,
+    Network,
+    Unknown,
+}
+
+/// What went wrong, read from the error text since errors arrive as text.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    Timeout,
+    ConnectionRefused,
+    NetworkUnreachable,
+    AuthenticationFailed,
+    TlsFailed,
+    DnsNoAnswer,
+    Cancelled,
+    Other,
+}
+
+impl FailureReason {
+    fn classify(category: FailureCategory, error: &str) -> Self {
+        let error = error.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| error.contains(w));
+        if has(&["cancel", "aborted", "interrupted"]) {
+            Self::Cancelled
+        } else if has(&["timed out", "timeout", "deadline has elapsed"]) {
+            Self::Timeout
+        } else if has(&["refused"]) {
+            Self::ConnectionRefused
+        } else if has(&["unreachable", "no route to host"]) {
+            Self::NetworkUnreachable
+        } else if has(&["tls", "ssl", "certificate"]) {
+            Self::TlsFailed
+        } else if has(&["auth", "password", "unauthorized", "invalid user"]) {
+            Self::AuthenticationFailed
+        } else if category == FailureCategory::Dns {
+            Self::DnsNoAnswer
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Where and why a connection failed. Shared by every failure record.
+#[derive(Serialize, Clone, Copy, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct FailureClass {
+    pub failure_stage: Option<ConnectStageName>,
+    pub failure_category: FailureCategory,
+    pub failure_reason: FailureReason,
+}
+
+impl FailureClass {
+    /// Prefers the failed stage inside the outbound connect to the connect
+    /// itself, which only wraps it.
+    pub fn from_stages(stages: &[ConnectStage], error: &str) -> Self {
+        let failed = || {
+            stages.iter().rev().filter(|stage| {
+                matches!(stage.outcome, ConnectStageOutcome::Failure)
+            })
+        };
+        let failure_stage = failed()
+            .find(|stage| stage.name != ConnectStageName::OutboundConnect)
+            .or_else(|| failed().next())
+            .map(|stage| stage.name);
+        let failure_category =
+            failure_stage.map_or(FailureCategory::Unknown, failure_category);
+        Self {
+            failure_stage,
+            failure_category,
+            failure_reason: FailureReason::classify(failure_category, error),
+        }
+    }
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionDiagnosticDetail {
+    pub id: uuid::Uuid,
+    pub status: String,
+    pub stages: Vec<crate::session::ConnectStage>,
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub failure: Option<FailureClass>,
 }
 
 type ConnectionMap = HashMap<uuid::Uuid, (Arc<TrackerInfo>, Option<Sender<()>>)>;
@@ -141,6 +323,10 @@ pub struct ClosedFlowInfo {
     pub download_total: u64,
     #[serde(rename = "start")]
     pub start_time: chrono::DateTime<Utc>,
+    #[serde(rename = "closedAt")]
+    pub closed_at: chrono::DateTime<Utc>,
+    #[serde(rename = "connectDurationMs")]
+    pub connect_duration_ms: f64,
     #[serde(rename = "chains")]
     pub proxy_chain: Vec<String>,
     #[serde(rename = "rule")]
@@ -156,6 +342,11 @@ pub struct ClosedFlowInfo {
     pub inbound: String,
     pub country: Option<String>,
     pub asn: Option<String>,
+    #[serde(flatten)]
+    pub timings: ConnectionTimings,
+    /// Shared, so copying a summary doesn't copy the timeline.
+    #[serde(skip)]
+    pub connect_trace: Arc<[crate::session::ConnectStage]>,
 }
 
 impl ClosedFlowInfo {
@@ -163,11 +354,16 @@ impl ClosedFlowInfo {
     /// extracting concrete fields from session_holder. The heavy
     /// `session_holder` is NOT carried over.
     pub fn from_tracker_info(info: &TrackerInfo) -> Self {
+        let connect_trace = info.session_holder.connect_diagnostics.snapshot();
         Self {
             uuid: info.uuid,
             upload_total: info.upload_total.load(Ordering::Acquire),
             download_total: info.download_total.load(Ordering::Acquire),
             start_time: info.start_time,
+            closed_at: Utc::now(),
+            connect_duration_ms: connect_trace
+                .last()
+                .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
             proxy_chain: info.proxy_chain.clone(),
             rule: info.rule.clone(),
             rule_payload: info.rule_payload.clone(),
@@ -181,6 +377,8 @@ impl ClosedFlowInfo {
             inbound: info.session_holder.typ.to_string(),
             country: info.session_holder.country.clone(),
             asn: info.session_holder.asn.clone(),
+            timings: ConnectionTimings::from_stages(&connect_trace),
+            connect_trace: connect_trace.into(),
         }
     }
 }
@@ -196,11 +394,15 @@ enum TickerState {
 }
 
 pub struct Manager {
+    events: std::sync::RwLock<Option<crate::app::events::EventPublisher>>,
+    proxy_quality: ProxyQualityStats,
     connections: std::sync::Mutex<ConnectionMap>,
     /// Ring buffer of recently closed connections for the /flows API.
     /// Uses `ClosedFlowInfo` (lightweight) instead of `Arc<TrackerInfo>`
     /// to avoid retaining `Session` after close.
     closed_flows: std::sync::Mutex<ClosedFlows>,
+    recent_failures: std::sync::Mutex<VecDeque<FailedConnection>>,
+    diagnostic_retention_secs: AtomicU64,
     upload_temp: AtomicU64,
     download_temp: AtomicU64,
     upload_blip: AtomicU64,
@@ -224,6 +426,10 @@ pub struct Manager {
     mem_hard_ratio_x100: AtomicU64,
     /// Cached memory usage in bytes, periodically refreshed by the ticker.
     mem_usage_cached: AtomicU64,
+    // Opt-in for extensions that reclaim caches before refusing new traffic.
+    live_admission_limit: Option<u64>,
+    rejected_since_sample: AtomicU64,
+    activity_tick: AtomicU64,
     // Spawn after the manager has an Arc so the worker can upgrade its Weak.
     ticker: OnceLock<Mutex<TickerState>>,
 }
@@ -243,13 +449,87 @@ impl ClosedFlows {
     }
 }
 
+fn diagnostic_cutoff(retention_secs: u64) -> chrono::DateTime<Utc> {
+    let Some(seconds) = i64::try_from(retention_secs).ok() else {
+        return chrono::DateTime::<Utc>::MIN_UTC;
+    };
+    let Some(duration) = chrono::Duration::try_seconds(seconds) else {
+        return chrono::DateTime::<Utc>::MIN_UTC;
+    };
+    Utc::now()
+        .checked_sub_signed(duration)
+        .unwrap_or(chrono::DateTime::<Utc>::MIN_UTC)
+}
+
+fn failure_category(stage: ConnectStageName) -> FailureCategory {
+    match stage {
+        ConnectStageName::TargetResolution
+        | ConnectStageName::DestinationDns
+        | ConnectStageName::DestinationResolution => FailureCategory::Dns,
+        ConnectStageName::RouteSelection => FailureCategory::Route,
+        ConnectStageName::OutboundConnect | ConnectStageName::TcpConnect => {
+            FailureCategory::OutboundConnect
+        }
+        ConnectStageName::ProxyHandshake | ConnectStageName::ProxyTransport => {
+            FailureCategory::ProxyHandshake
+        }
+        ConnectStageName::ConnectionFailed => FailureCategory::Unknown,
+        _ => FailureCategory::Network,
+    }
+}
+
 /// Default hard-mode trigger: 2x the soft limit.
 const DEFAULT_HARD_RATIO_X100: u64 = 200;
 /// When Hard mode fires, close this fraction of connections (20%).
 const HARD_CLOSE_FRACTION_NUM: u64 = 20;
 const HARD_CLOSE_FRACTION_DEN: u64 = 100;
 
+fn hard_threshold(limit: u64, ratio_x100: u64) -> u64 {
+    (limit as u128 * ratio_x100 as u128 / 100).min(u64::MAX as u128) as u64
+}
+
+fn rejected_sample(
+    limit: u64,
+    cached: u64,
+    live_limit: Option<u64>,
+    measure: impl FnOnce() -> u64,
+) -> Option<(u64, u64)> {
+    let (current, threshold) = match live_limit {
+        Some(hard) => match measure() {
+            0 => (cached, limit), // measurement unavailable
+            current => (current, hard),
+        },
+        None => (cached, limit),
+    };
+    (current > threshold).then_some((current, threshold))
+}
+
 impl Manager {
+    pub fn set_event_publisher(&self, events: crate::app::events::EventPublisher) {
+        self.proxy_quality.start_run(events.run_id());
+        *self.events.write().unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    pub(crate) fn proxy_quality(&self) -> &ProxyQualityStats {
+        &self.proxy_quality
+    }
+
+    fn publish_event(
+        &self,
+        event_type: &'static str,
+        severity: crate::app::events::EventSeverity,
+        data: serde_json::Value,
+    ) {
+        if let Some(events) = self
+            .events
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            events.publish(event_type, severity, "statistics", data);
+        }
+    }
+
     pub fn new() -> Arc<Self> {
         // Read memory limit from environment variable.
         // Format: CLASH_RS_MEM_LIMIT_MB=40  (soft limit, close oldest conns)
@@ -301,12 +581,20 @@ impl Manager {
             Err(_) => DEFAULT_HARD_RATIO_X100,
         };
 
+        // Opt-in: CLASH_RS_MEM_ADMIT_UNTIL_HARD=1 keeps admitting new
+        // connections until freshly measured usage passes the Hard threshold,
+        // instead of rejecting at 1x the limit. Caches are still cleared at
+        // 1x. Only applies with `:hard` and a ratio above 1.
         let manager = Arc::new(Self {
+            events: std::sync::RwLock::new(None),
+            proxy_quality: Default::default(),
             connections: Default::default(),
             closed_flows: std::sync::Mutex::new(ClosedFlows {
                 ring: VecDeque::new(),
                 cap: ClosedFlows::DEFAULT_CAP,
             }),
+            recent_failures: Default::default(),
+            diagnostic_retention_secs: AtomicU64::new(300),
             upload_temp: AtomicU64::new(0),
             download_temp: AtomicU64::new(0),
             upload_blip: AtomicU64::new(0),
@@ -319,6 +607,13 @@ impl Manager {
             dns_resolver: RwLock::new(None),
             mem_hard_ratio_x100: AtomicU64::new(hard_ratio_x100),
             mem_usage_cached: AtomicU64::new(0),
+            live_admission_limit: (mode == MemLimitMode::Hard
+                && hard_ratio_x100 > 100
+                && std::env::var("CLASH_RS_MEM_ADMIT_UNTIL_HARD").as_deref()
+                    == Ok("1"))
+            .then(|| hard_threshold(limit_bytes, hard_ratio_x100)),
+            rejected_since_sample: AtomicU64::new(0),
+            activity_tick: AtomicU64::new(0),
             ticker: OnceLock::new(),
         });
         manager.ticker.get_or_init(|| {
@@ -351,10 +646,14 @@ impl Manager {
         &self,
         resolver: &ThreadSafeDNSResolver,
         closed_flows_cap: Option<usize>,
+        diagnostic_retention_secs: Option<u64>,
     ) {
         *self.dns_resolver.write().await = Some(Arc::downgrade(resolver));
         let mut closed_flows = self.closed_flows.lock().unwrap();
         closed_flows.cap = closed_flows_cap.unwrap_or(ClosedFlows::DEFAULT_CAP);
+        let retention_secs = diagnostic_retention_secs.unwrap_or(300);
+        self.diagnostic_retention_secs
+            .store(retention_secs, Ordering::Relaxed);
         closed_flows.trim();
     }
 
@@ -364,21 +663,42 @@ impl Manager {
         // When memory drops below limit, new connections are accepted again.
         let limit = self.mem_limit_bytes.load(Ordering::Relaxed);
         if limit > 0 {
-            let current = self.mem_usage_cached.load(Ordering::Relaxed);
-            if current > limit {
-                // Memory over limit - reject this new connection.
-                // close_notify signals the connection to close immediately.
+            let cached = self.mem_usage_cached.load(Ordering::Relaxed);
+            if let Some((current, threshold)) =
+                rejected_sample(limit, cached, self.live_admission_limit, || {
+                    self.memory_usage() as u64
+                })
+            {
                 let _ = close_notify.send(());
-                warn!(
-                    "memory pressure: {} bytes > {} limit, rejected new connection \
-                     (existing conns kept alive)",
-                    current, limit
-                );
+                if self.rejected_since_sample.fetch_add(1, Ordering::Relaxed) == 0 {
+                    self.publish_event(
+                        "resource.connection_rejected",
+                        crate::app::events::EventSeverity::Warning,
+                        serde_json::json!({ "usageBytes": current, "limitBytes": threshold }),
+                    );
+                    warn!(
+                        "memory pressure: {current} bytes > {threshold} limit, \
+                         rejected new connection"
+                    );
+                }
                 return;
             }
         }
 
+        let connect_ms = info
+            .session_holder
+            .connect_diagnostics
+            .with_stages(ConnectionTimings::from_stages)
+            .outbound_connect_ms;
+        self.proxy_quality.record(
+            info.session_holder.quality_run,
+            &info.quality_proxies,
+            info.uuid,
+            connect_ms,
+            true,
+        );
         let mut connections = self.connections.lock().unwrap();
+        info.touch(self);
         connections.insert(info.uuid, (info, Some(close_notify)));
     }
 
@@ -386,8 +706,13 @@ impl Manager {
     /// When the connection has an inbound_user, its final byte counts are
     /// accumulated into `user_period_stats` so they survive connection close.
     pub fn untrack(&self, id: uuid::Uuid) {
-        // Called in Drop, maybe while unwinding: must not panic on a poisoned
-        // lock. Only one lock is held at a time.
+        // Called in Drop, maybe while unwinding: recover poisoned locks. Hold
+        // both locks across the handoff so ID lookup sees the connection in
+        // either the active or closed collection.
+        let mut closed_flows = self
+            .closed_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let removed = self
             .connections
             .lock()
@@ -414,10 +739,6 @@ impl Manager {
         // The ring keeps a light record: holding on to the sessions made
         // memory grow.
         let flow = ClosedFlowInfo::from_tracker_info(&info);
-        let mut closed_flows = self
-            .closed_flows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         closed_flows.ring.push_back(flow);
         closed_flows.trim();
     }
@@ -432,13 +753,142 @@ impl Manager {
 
     /// Return a snapshot of recently closed connections.
     pub fn closed_flows_snapshot(&self) -> Vec<ClosedFlowInfo> {
-        self.closed_flows
+        let mut closed_flows = self
+            .closed_flows
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner);
+        closed_flows.trim();
+        closed_flows.ring.iter().cloned().collect()
+    }
+
+    /// Also counts a failure against every proxy the session tried.
+    pub fn record_failed_connection(
+        &self,
+        session: &Session,
+        error: impl Into<String>,
+    ) -> FailureClass {
+        const CAP: usize = 128;
+        let error = error.into();
+        let id = uuid::Uuid::new_v4();
+        self.proxy_quality.record(
+            session.quality_run,
+            &session.attempted_proxies(),
+            id,
+            None,
+            false,
+        );
+        let failure = session
+            .connect_diagnostics
+            .with_stages(|stages| FailureClass::from_stages(stages, &error));
+        session.connect_diagnostics.record_event(
+            ConnectStageName::ConnectionFailed,
+            ConnectStageOutcome::Failure,
+            Some(error.clone()),
+        );
+        let mut failures = self
+            .recent_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cutoff = diagnostic_cutoff(
+            self.diagnostic_retention_secs.load(Ordering::Relaxed),
+        );
+        failures.retain(|entry| entry.recorded_at >= cutoff);
+        let stages = session.connect_diagnostics.snapshot();
+        failures.push_back(FailedConnection {
+            id,
+            recorded_at: Utc::now(),
+            host: session.destination.host(),
+            inbound: session.typ.to_string(),
+            source: session.source.to_string(),
+            network: match session.network {
+                crate::session::Network::Tcp => "tcp".to_owned(),
+                crate::session::Network::Udp => "udp".to_owned(),
+            },
+            connect_duration_ms: stages
+                .last()
+                .map_or(0.0, |stage| stage.offset_ms + stage.duration_ms),
+            stages: stages.into(),
+            error,
+            failure,
+        });
+        while failures.len() > CAP {
+            failures.pop_front();
+        }
+        failure
+    }
+
+    pub fn recent_failures_snapshot(&self) -> Vec<FailedConnection> {
+        let cutoff = diagnostic_cutoff(
+            self.diagnostic_retention_secs.load(Ordering::Relaxed),
+        );
+        let mut failures = self
+            .recent_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        failures.retain(|entry| entry.recorded_at >= cutoff);
+        failures.iter().cloned().collect()
+    }
+
+    pub fn connection_diagnostic(
+        &self,
+        id: uuid::Uuid,
+    ) -> Option<ConnectionDiagnosticDetail> {
+        if let Some(info) = self
+            .connections
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .map(|(info, _)| info.clone())
+        {
+            return Some(ConnectionDiagnosticDetail {
+                id,
+                status: "active".to_owned(),
+                stages: info.session_holder.connect_diagnostics.snapshot(),
+                error: None,
+                failure: None,
+            });
+        }
+
+        let cutoff = diagnostic_cutoff(
+            self.diagnostic_retention_secs.load(Ordering::Relaxed),
+        );
+        let closed = self
+            .closed_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
             .ring
             .iter()
-            .cloned()
-            .collect()
+            .find(|flow| flow.uuid == id && flow.closed_at >= cutoff)
+            .cloned();
+        if let Some(flow) = closed {
+            let error = flow
+                .connect_trace
+                .iter()
+                .find(|stage| matches!(stage.outcome, ConnectStageOutcome::Failure))
+                .map(|stage| stage.error.clone().unwrap_or_default());
+            return Some(ConnectionDiagnosticDetail {
+                id,
+                status: "closed".to_owned(),
+                failure: error.as_deref().map(|error| {
+                    FailureClass::from_stages(&flow.connect_trace, error)
+                }),
+                stages: flow.connect_trace.to_vec(),
+                error,
+            });
+        }
+
+        self.recent_failures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|failure| failure.id == id && failure.recorded_at >= cutoff)
+            .map(|failure| ConnectionDiagnosticDetail {
+                id,
+                status: "failed".to_owned(),
+                stages: failure.stages.to_vec(),
+                error: Some(failure.error.clone()),
+                failure: Some(failure.failure),
+            })
     }
 
     /// Return per-user traffic accumulated since the last call (for both closed
@@ -520,6 +970,13 @@ impl Manager {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let cutoff = diagnostic_cutoff(
+            self.diagnostic_retention_secs.load(Ordering::Relaxed),
+        );
+        let mut recent_closed = self.closed_flows_snapshot();
+        recent_closed.retain(|flow| flow.closed_at >= cutoff);
+        let keep_from = recent_closed.len().saturating_sub(100);
+        recent_closed.drain(..keep_from);
         let mut connections = vec![];
         let infos: Vec<_> = {
             let conns = self.connections.lock().unwrap();
@@ -537,6 +994,10 @@ impl Manager {
                 rule: t.rule.clone(),
                 rule_payload: t.rule_payload.clone(),
                 session: t.session_holder.as_map(),
+                timings: t
+                    .session_holder
+                    .connect_diagnostics
+                    .with_stages(ConnectionTimings::from_stages),
                 ..Default::default()
             });
         }
@@ -550,21 +1011,48 @@ impl Manager {
                 .load(std::sync::atomic::Ordering::Relaxed),
             connections,
             memory: self.memory_usage(),
+            recent_failures: self.recent_failures_snapshot(),
+            recent_closed,
         }
     }
 
-    /// Returns the process memory footprint in bytes.
-    ///
-    /// On macOS this reads `ri_phys_footprint` (matching Activity Monitor and
-    /// macOS memory pressure, including compressed anonymous pages) and falls
-    /// back to `memory_stats` RSS if unavailable. `CLASH_RS_MEM_LIMIT_MB`
-    /// enforcement uses the same metric so reporting and limits stay aligned.
     pub fn memory_usage(&self) -> usize {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            if let Some(footprint) = macos_phys_footprint() {
-                return footprint;
+            // Use phys_footprint instead of RSS. The OS enforces memory limits
+            // (e.g. the iOS Network Extension 50 MB JetSam budget) based on
+            // phys_footprint (dirty + compressed pages owned by this process).
+            // RSS overstates usage by including shared read-only
+            // framework/dylib mappings that don't count toward the JetSam
+            // limit.
+            use libc::{
+                RUSAGE_INFO_V0, c_int, getpid, rusage_info_t, rusage_info_v0,
+            };
+            use std::mem::MaybeUninit;
+            // libc (since 0.2.191) only declares proc_pid_rusage on macOS,
+            // but libSystem exports it on iOS too.
+            unsafe extern "C" {
+                fn proc_pid_rusage(
+                    pid: c_int,
+                    flavor: c_int,
+                    buffer: *mut rusage_info_t,
+                ) -> c_int;
             }
+            let mut info = MaybeUninit::<rusage_info_v0>::uninit();
+            // SAFETY: proc_pid_rusage is safe to call with a valid pid and an
+            // appropriately sized output buffer; we check the return value.
+            let ret = unsafe {
+                proc_pid_rusage(
+                    getpid(),
+                    RUSAGE_INFO_V0,
+                    info.as_mut_ptr() as *mut rusage_info_t,
+                )
+            };
+            if ret == 0 {
+                // SAFETY: proc_pid_rusage succeeded (returned 0).
+                return unsafe { info.assume_init() }.ri_phys_footprint as usize;
+            }
+            // fall through to memory_stats() if proc_pid_rusage failed
         }
         memory_stats().map(|x| x.physical_mem).unwrap_or(0)
     }
@@ -610,12 +1098,14 @@ impl Manager {
         // Traffic blip still updates every 1s.
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
         let mut mem_check_counter: u32 = 0;
-        let mut trim_counter: u32 = 0;
         loop {
             ticker.tick().await;
             let Some(manager) = manager.upgrade() else {
                 return;
             };
+            if manager.live_admission_limit.is_some() {
+                manager.activity_tick.fetch_add(1, Ordering::Relaxed);
+            }
             manager.upload_blip.store(
                 manager.upload_temp.swap(0, Ordering::Relaxed),
                 Ordering::Relaxed,
@@ -631,27 +1121,16 @@ impl Manager {
                 mem_check_counter = 0;
                 manager.check_memory_pressure().await;
             }
-
-            // Periodically return freed allocator magazine pages to the OS on
-            // macOS so `phys_footprint` does not stay inflated after traffic
-            // bursts.
-            trim_counter += 1;
-            if trim_counter >= 30 {
-                trim_counter = 0;
-                release_allocator_memory();
-            }
         }
     }
 
     /// Check memory usage and take action if over the limit.
     ///
     /// Strategy (network stays up, just slower):
-    /// - New connections are rejected in `track()` when over limit (soft &
-    ///   hard)
+    /// - Live admission defers rejection until the hard threshold.
     /// - Soft mode: only reject new connections, keep all existing alive
     /// - Hard mode: also close existing connections when severely over limit
-    ///   (2x) to prevent OOM crash. This is last-resort, only triggers at 2x
-    ///   limit.
+    ///   (default 2x) to prevent OOM.
     ///
     /// When memory drops below limit, all restrictions auto-clear.
     ///
@@ -676,17 +1155,49 @@ impl Manager {
         // limits >= 4GiB to 0).
         let limit_u64 = limit;
 
+        let rejected = self.rejected_since_sample.swap(0, Ordering::Relaxed);
+        if rejected > 1 {
+            warn!(
+                "memory pressure: rejected {rejected} connections in the last \
+                 sample interval (including first)"
+            );
+        }
+
         // --- Business-layer cache cleanup (both modes, when over 1x limit) ---
         // Free references so jemalloc can reclaim pages.  This is the primary
         // mechanism for RSS reduction: without freeing the objects, no amount
         // of allocator tuning will help.
         if (current as u64) > limit_u64 {
+            if self.live_admission_limit.is_some() {
+                let (tcp, udp) = {
+                    let connections = self
+                        .connections
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let udp = connections
+                        .values()
+                        .filter(|(info, _)| {
+                            info.session_holder.network
+                                == crate::session::Network::Udp
+                        })
+                        .count();
+                    (connections.len() - udp, udp)
+                };
+                warn!(
+                    "memory pressure: {current} bytes, active TCP {tcp}, UDP {udp}"
+                );
+            }
             // 1. Clear closed_flows ring buffer (biggest business-layer cache)
             {
                 let ring =
                     std::mem::take(&mut self.closed_flows.lock().unwrap().ring);
                 let freed = ring.len();
                 if freed > 0 {
+                    self.publish_event(
+                        "resource.closed_flows_cleared",
+                        crate::app::events::EventSeverity::Warning,
+                        serde_json::json!({ "entries": freed, "usageBytes": current, "limitBytes": limit_u64 }),
+                    );
                     drop(ring);
                     warn!(
                         "memory pressure: cleared {} closed_flows entries ({} \
@@ -738,10 +1249,8 @@ impl Manager {
                 // closing connections that are no longer necessary.
                 let current = self.memory_usage();
                 // Fix(2026-08-04): clamp u128 -> usize (32-bit safety).
-                let threshold = ((limit_u64 as u128 * ratio_x100 as u128 / 100)
-                    .min(usize::MAX as u128))
-                    as usize;
-                if current <= threshold {
+                let threshold = hard_threshold(limit_u64, ratio_x100);
+                if current as u64 <= threshold {
                     return;
                 }
 
@@ -758,32 +1267,16 @@ impl Manager {
                         return;
                     }
 
-                    // Smart eviction: prioritize closing connections that are
-                    // (a) UDP (cheaper to reconnect — P2P/QUIC retransmit)
-                    // (b) idle (lowest total bytes transferred)
-                    // This avoids killing active TCP streams (SSH, video,
-                    // downloads).
-                    let mut candidates: Vec<(uuid::Uuid, u64, bool)> = connections
+                    // A new or recently used flow can have very few lifetime
+                    // bytes. Rank idle connections first, before protocol and
+                    // byte count.
+                    let tick = self.activity_tick.load(Ordering::Relaxed);
+                    let mut candidates: Vec<_> = connections
                         .iter()
-                        .filter(|(_, (_, close_notify_opt))| {
-                            close_notify_opt.is_some()
-                        })
-                        .map(|(id, (info, _))| {
-                            let bytes = info.upload_total.load(Ordering::Relaxed)
-                                + info.download_total.load(Ordering::Relaxed);
-                            let is_udp = info.session_holder.network
-                                == crate::session::Network::Udp;
-                            (*id, bytes, is_udp)
-                        })
+                        .filter(|(_, (_, close))| close.is_some())
+                        .map(|(id, (info, _))| (*id, info.eviction_key(tick)))
                         .collect();
-                    // Sort: UDP first (evict before TCP), then by ascending
-                    // bytes (idle before active).  Stable
-                    // sort keeps insertion order
-                    // for ties (older connections evicted first).
-                    candidates.sort_by(|a, b| {
-                        // UDP (true) sorts before TCP (false)
-                        b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1))
-                    });
+                    candidates.sort_unstable_by_key(|(_, key)| *key);
 
                     // Close only the bottom 20% (not 50%) to keep network
                     // partially up — gives the system room to recover.
@@ -823,11 +1316,16 @@ impl Manager {
                 }
 
                 if closed > 0 {
+                    self.publish_event(
+                        "resource.connections_evicted",
+                        crate::app::events::EventSeverity::Error,
+                        serde_json::json!({ "connections": closed, "usageBytes": current, "limitBytes": threshold }),
+                    );
                     warn!(
-                        "memory pressure SEVERE: {} bytes > {}x{} limit, \
-                         smart-evicted {}/{} connections (target {}, UDP+idle \
+                        "memory pressure SEVERE: {} bytes > {} limit, \
+                         smart-evicted {}/{} connections (target {}, idle then UDP \
                          first, hard mode)",
-                        current, ratio_x100, limit_u64, closed, count, to_close
+                        current, threshold, closed, count, to_close
                     );
                 }
             }
@@ -835,29 +1333,9 @@ impl Manager {
     }
 }
 
-/// Returns the current process `ri_phys_footprint` on macOS, matching Activity
-/// Monitor's Memory column (including compressed anonymous pages).
-#[cfg(target_os = "macos")]
-fn macos_phys_footprint() -> Option<usize> {
-    // SAFETY: `rusage_info_v2` matches `RUSAGE_INFO_V2` in macOS libproc, and
-    // `libc::getpid()` always identifies the current process.
-    unsafe {
-        let mut info: libc::rusage_info_v2 = std::mem::zeroed();
-        let rc = libc::proc_pid_rusage(
-            libc::getpid(),
-            libc::RUSAGE_INFO_V2,
-            (&mut info as *mut libc::rusage_info_v2).cast::<libc::rusage_info_t>(),
-        );
-        if rc == 0 && info.ri_phys_footprint > 0 {
-            return usize::try_from(info.ri_phys_footprint).ok();
-        }
-    }
-    None
-}
-
 /// Prompts the system allocator to return idle freed pages to the OS.
 fn release_allocator_memory() {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         unsafe extern "C" {
             fn malloc_zone_pressure_relief(
@@ -877,6 +1355,115 @@ fn release_allocator_memory() {
 mod tests {
     use super::*;
 
+    fn stage(name: ConnectStageName, outcome: ConnectStageOutcome) -> ConnectStage {
+        ConnectStage {
+            name,
+            offset_ms: 5.0,
+            duration_ms: 2.0,
+            outcome,
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dial_from_before_a_reload_is_not_counted_in_the_new_run() {
+        let mgr = Manager::new();
+        mgr.proxy_quality().start_run("old");
+        let mut sess = Session {
+            quality_run: mgr.proxy_quality().run(),
+            ..Default::default()
+        };
+        let proxy =
+            ProxyRef::new("p", None, crate::proxy::OutboundType::Shadowsocks);
+        sess.attempted_proxies
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(proxy.clone());
+        mgr.proxy_quality().start_run("new");
+        mgr.record_failed_connection(&sess, "connection refused");
+        assert!(mgr.proxy_quality().history(proxy.id).is_none());
+
+        sess.quality_run = mgr.proxy_quality().run();
+        mgr.record_failed_connection(&sess, "connection refused");
+        assert_eq!(
+            mgr.proxy_quality()
+                .history(proxy.id)
+                .map(|h| h.proxy.failures),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn failures_name_the_inner_stage_and_reason() {
+        let stages = [
+            stage(
+                ConnectStageName::RouteSelection,
+                ConnectStageOutcome::Success,
+            ),
+            stage(ConnectStageName::TcpConnect, ConnectStageOutcome::Failure),
+            stage(
+                ConnectStageName::OutboundConnect,
+                ConnectStageOutcome::Failure,
+            ),
+        ];
+        let failure =
+            FailureClass::from_stages(&stages, "Connection refused (os error 111)");
+        assert_eq!(failure.failure_stage, Some(ConnectStageName::TcpConnect));
+        assert_eq!(failure.failure_category, FailureCategory::OutboundConnect);
+        assert_eq!(failure.failure_reason, FailureReason::ConnectionRefused);
+
+        let dns = [stage(
+            ConnectStageName::DestinationDns,
+            ConnectStageOutcome::Failure,
+        )];
+        let cases = [
+            (&dns[..], "no record found", FailureReason::DnsNoAnswer),
+            (&dns[..], "deadline has elapsed", FailureReason::Timeout),
+            (&[][..], "tls handshake eof", FailureReason::TlsFailed),
+            (
+                &[][..],
+                "authentication failed",
+                FailureReason::AuthenticationFailed,
+            ),
+            (
+                &[][..],
+                "Network is unreachable",
+                FailureReason::NetworkUnreachable,
+            ),
+            (&[][..], "connection reset", FailureReason::Other),
+        ];
+        for (stages, error, reason) in cases {
+            assert_eq!(
+                FailureClass::from_stages(stages, error).failure_reason,
+                reason,
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn timings_come_from_the_stages() {
+        let mut first = stage(
+            ConnectStageName::FirstResponseReceived,
+            ConnectStageOutcome::Success,
+        );
+        first.offset_ms = 40.0;
+        let timings = ConnectionTimings::from_stages(&[
+            stage(
+                ConnectStageName::RouteSelection,
+                ConnectStageOutcome::Success,
+            ),
+            stage(
+                ConnectStageName::UdpAssociation,
+                ConnectStageOutcome::Success,
+            ),
+            first,
+        ]);
+        assert_eq!(timings.route_duration_ms, Some(2.0));
+        assert_eq!(timings.outbound_connect_ms, Some(2.0));
+        assert_eq!(timings.first_response_ms, Some(40.0));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ticker_resumes_interrupted_stop_and_stops_sampling() {
         use std::time::Duration;
@@ -884,7 +1471,7 @@ mod tests {
         let mgr = Manager::new();
         let resolver: ThreadSafeDNSResolver =
             Arc::new(crate::app::dns::MockClashResolver::new());
-        mgr.activate(&resolver, None).await;
+        mgr.activate(&resolver, None, None).await;
         mgr.push_uploaded(4);
         mgr.push_downloaded(9);
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -944,8 +1531,73 @@ mod tests {
         }
         assert_eq!(mgr.closed_flows_snapshot().len(), 3);
 
-        mgr.activate(&resolver, Some(2)).await;
+        mgr.activate(&resolver, Some(2), None).await;
         assert_eq!(mgr.closed_flows_snapshot().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_drops_closed_flows_past_diagnostic_retention() {
+        let mgr = Manager::new();
+        let uuid = uuid::Uuid::from_u128(1);
+        let (close, _closed) = tokio::sync::oneshot::channel();
+        mgr.track(
+            Arc::new(TrackerInfo {
+                uuid,
+                ..Default::default()
+            }),
+            close,
+        );
+        mgr.untrack(uuid);
+        assert_eq!(mgr.snapshot().recent_closed.len(), 1);
+
+        for flow in &mut mgr
+            .closed_flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ring
+        {
+            flow.closed_at -= chrono::Duration::seconds(301);
+        }
+        assert!(mgr.snapshot().recent_closed.is_empty());
+        assert!(mgr.connection_diagnostic(uuid).is_none());
+        assert_eq!(mgr.closed_flows_snapshot().len(), 1);
+    }
+
+    #[test]
+    fn idle_heavy_flow_precedes_recent_small_flows() {
+        let idle = TrackerInfo::default();
+        idle.download_total.store(8 << 20, Ordering::Relaxed);
+        let mut recent = TrackerInfo::default();
+        recent.session_holder.network = crate::session::Network::Udp;
+        recent.last_activity.store(9, Ordering::Relaxed);
+        assert!(idle.eviction_key(10) < recent.eviction_key(10));
+        assert!(!idle.eviction_key(5).0);
+        assert!(recent.eviction_key(13).0);
+    }
+
+    #[test]
+    fn admission_recovers_without_waiting_for_the_next_sample() {
+        let limit = 32 << 20;
+        let hard = hard_threshold(limit, 125);
+        assert_eq!(hard, 40 << 20);
+        let stale = 42_649_296;
+        assert_eq!(
+            rejected_sample(limit, stale, Some(hard), || 34_096_824),
+            None
+        );
+        assert_eq!(
+            rejected_sample(limit, 0, Some(hard), || stale),
+            Some((stale, hard))
+        );
+        assert_eq!(
+            rejected_sample(limit, stale, Some(hard), || 0),
+            Some((stale, limit))
+        );
+        assert_eq!(
+            rejected_sample(limit, stale, None, || 1),
+            Some((stale, limit))
+        );
+        assert_eq!(hard_threshold(u64::MAX, 200), u64::MAX);
     }
 
     #[test]
@@ -1021,6 +1673,10 @@ mod tests {
     #[tokio::test]
     async fn check_memory_pressure_trims_closed_flows_and_updates_cache() {
         let mgr = Manager::new();
+        // QEMU user mode reports every smaps Rss as 0.
+        if mgr.memory_usage() == 0 {
+            return;
+        }
         let uuid = uuid::Uuid::from_u128(42);
         let info = TrackerInfo {
             uuid,
@@ -1037,16 +1693,5 @@ mod tests {
 
         assert!(mgr.closed_flows_snapshot().is_empty());
         assert!(mgr.mem_usage_cached.load(Ordering::Relaxed) > 0);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_phys_footprint_is_nonzero_and_trim_is_safe() {
-        let footprint = macos_phys_footprint();
-        assert!(
-            footprint.is_some_and(|v| v > 0),
-            "expected non-zero macOS phys_footprint, got {footprint:?}"
-        );
-        release_allocator_memory();
     }
 }
