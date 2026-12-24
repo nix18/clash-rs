@@ -53,7 +53,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_registry_resolves_direct_and_rejects_named_proxy() {
+    async fn dropped_registry_resolves_direct_and_rejects_named_proxy()
+    -> io::Result<()> {
         let registry: OutboundHandlerRegistry = Default::default();
         registry
             .write()
@@ -64,10 +65,11 @@ mod tests {
 
         drop(registry);
         assert_eq!(
-            find_outbound(&weak, PROXY_DIRECT).await.unwrap().name(),
+            find_outbound(&weak, PROXY_DIRECT).await?.name(),
             PROXY_DIRECT
         );
         let err = find_outbound(&weak, "proxy").await.err();
         assert_eq!(err.map(|e| e.kind()), Some(io::ErrorKind::NotConnected));
+        Ok(())
     }
 }
