@@ -64,13 +64,6 @@ fn into_stream(upgraded: Upgraded) -> Option<AnyStream> {
     Some(join_prefixed(&parts.read_buf, r, w))
 }
 
-fn service_unavailable() -> Response<BoxBody<Bytes, std::io::Error>> {
-    let mut res =
-        Response::new(Empty::new().map_err(|never| match never {}).boxed());
-    *res.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
-    res
-}
-
 async fn proxy(
     mut req: Request<hyper::body::Incoming>,
     src: SocketAddr,
@@ -89,7 +82,11 @@ async fn proxy(
         match maybe_socks_addr(req.uri()) {
             Some(addr) => {
                 let Some(dispatcher) = dispatcher.upgrade() else {
-                    return Ok(service_unavailable());
+                    let mut res = Response::new(
+                        Empty::new().map_err(|never| match never {}).boxed(),
+                    );
+                    *res.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+                    return Ok(res);
                 };
                 tokio::task::spawn(async move {
                     match hyper::upgrade::on(req).await {
@@ -128,12 +125,6 @@ async fn proxy(
                 .unwrap()),
         }
     } else {
-        // Hold the retiring dispatcher until upstream handoff finishes so a
-        // concurrent reload cannot drop it between this check and
-        // `Connector::call`; dropped once response headers arrive.
-        let Some(_dispatcher) = dispatcher.upgrade() else {
-            return Ok(service_unavailable());
-        };
         // The proxy credentials are for us, not the target.
         req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         let downstream = hyper::upgrade::on(&mut req);
