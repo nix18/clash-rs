@@ -179,12 +179,10 @@ impl RuntimeComponents {
         self.dns_listener.join().await;
         self.inbound_manager.shutdown();
         self.inbound_manager.join().await;
-        // Health checks, provider refreshes, group persistence and idle
-        // upstream DNS connections of a replaced configuration would otherwise
-        // keep running.
+        // Health checks, provider refreshes and group persistence of a
+        // replaced configuration would otherwise keep running.
         self.outbound_manager.stop();
         self.router.stop();
-        self.dns_resolver.reset_connections().await;
     }
 }
 
