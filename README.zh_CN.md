@@ -32,6 +32,7 @@
 - **TUN 启动期网络监听首次出站校验**（[上游 PR #1969](https://github.com/oxi-proxy/clash-rs/pull/1969)）：打开系统路由事件源后执行一次非侵入式初始检查，消除开机阶段出口网卡晚于配置解析就绪时的竞态丢事件问题，并在初始无可用出口网卡时自动进入退避重试，避免 TUN 路由黑洞。
 - **热重载 DNS 强引用死环与后台任务泄漏修复**（[上游 PR #1989](https://github.com/oxi-proxy/clash-rs/pull/1989)）：将 `DnsClient` / `DnsRuntimeProvider` / `HttpClient` 引导路由中的出站注册表改为弱引用，并为 `DnsClient` 后台任务启用 `AbortOnDropHandle`，彻底消除无存活连接时热重载导致的整代对象与句柄泄漏。
 - **热重载期间从活跃会话中彻底释放旧代配置引用**（[上游 PR #1994](https://github.com/oxi-proxy/clash-rs/pull/1994)）：在 `dispatch_stream_to` 进入 `copy_bidirectional` 前原地释放 `Arc<Dispatcher>` 与 `AnyOutboundHandler`，让 SOCKS5 UDP 关联随旧监听同步结束，将 AnyTLS 入站连接改为 `Weak<Dispatcher>`，并为 TUIC/Naive/Tailscale 活跃流补齐生命周期守护，确保长连接平滑跨重载的同时不钉死旧代 `RuntimeComponents`。
+- **热重载期间释放 HTTP/1.1 Keep-Alive 与各入站静默预连接占用的旧代配置**（[上游 PR #1997](https://github.com/oxi-proxy/clash-rs/pull/1997)）：将 HTTP 入站 `ProxyService` 与 `Connector` 改为持有 `Weak<Dispatcher>`，旧监听停止时优雅关闭空闲 HTTP/1.1 keep-alive 连接（释放 `hyper_util::Client` 池化上游连接与 1 MiB `duplex` 缓冲）并清理卡滞半包请求头，同时保证传输中的流式响应平滑完成；同步收敛 HTTP、Mixed、Shadowsocks、SOCKS5 与 AnyTLS 入站静默握手阶段的配置滞留。
 
 ### 版本号与产物下载
 
