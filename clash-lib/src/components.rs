@@ -565,7 +565,44 @@ pub(crate) async fn create_components(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::session::SocksAddr;
+    use bytes::BytesMut;
+    use std::{io, net::SocketAddr, time::Duration};
+    use tokio::{
+        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+        net::{TcpStream, UdpSocket},
+    };
+
+    /// Reloads into `new` and waits until nothing holds the old config.
+    async fn replace_and_wait_for_drop(
+        new: &RuntimeComponents,
+        old: Arc<RuntimeComponents>,
+    ) -> anyhow::Result<()> {
+        let components = Arc::downgrade(&old);
+        let outbounds = Arc::downgrade(&old.outbound_manager);
+        let resolver = Arc::downgrade(&old.dns_resolver);
+        let router = Arc::downgrade(&old.router);
+        let dispatcher = Arc::downgrade(&old.dispatcher);
+        let inbounds = Arc::downgrade(&old.inbound_manager);
+
+        anyhow::ensure!(new.replace_listeners(&old).await.is_empty());
+        old.events.revoke();
+        drop(old);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while components.strong_count() > 0
+                || outbounds.strong_count() > 0
+                || resolver.strong_count() > 0
+                || router.strong_count() > 0
+                || dispatcher.strong_count() > 0
+                || inbounds.strong_count() > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn replaced_runtime_components_drop_without_reference_cycles()
@@ -617,37 +654,128 @@ rules:
             create_components(cwd.path().into(), "cache.db", cfg1, None).await?,
         );
 
-        let weak_components = Arc::downgrade(&old);
-        let weak_outbounds = Arc::downgrade(&old.outbound_manager);
-        let weak_resolver = Arc::downgrade(&old.dns_resolver);
-        let weak_router = Arc::downgrade(&old.router);
-        let weak_dispatcher = Arc::downgrade(&old.dispatcher);
-        let weak_inbounds = Arc::downgrade(&old.inbound_manager);
-
         let cfg2 = crate::Config::Str(yaml.to_owned()).try_parse()?;
         let replacement = Arc::new(
             create_components(cwd.path().into(), "cache.db", cfg2, Some(&old))
                 .await?,
         );
-        replacement.replace_listeners(&old).await;
-        old.events.revoke();
-        drop(old);
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while weak_components.strong_count() > 0
-                || weak_outbounds.strong_count() > 0
-                || weak_resolver.strong_count() > 0
-                || weak_router.strong_count() > 0
-                || weak_dispatcher.strong_count() > 0
-                || weak_inbounds.strong_count() > 0
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
+        replace_and_wait_for_drop(&replacement, old).await?;
 
         replacement.stop_listeners().await;
         replacement.statistics_manager.stop().await;
+        Ok(())
+    }
+
+    async fn ping(
+        stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    ) -> io::Result<()> {
+        stream.write_all(b"hello").await?;
+        let mut reply = [0; 5];
+        stream.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"world");
+        Ok(())
+    }
+
+    /// TCP tunnels outlive a reload and UDP associations end with their
+    /// listener; neither keeps the old config.
+    #[tokio::test]
+    async fn open_connections_do_not_keep_the_replaced_config() -> anyhow::Result<()>
+    {
+        use crate::proxy::{
+            OutboundHandler,
+            socks::inbound::{decode_datagram, encode_datagram},
+            utils::test_utils::echo::TcpEchoServer,
+        };
+
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let mixed = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
+        let anytls = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
+        let create = async |active| {
+            let config = crate::Config::Str(format!(
+                "mixed-port: {}
+listeners:
+  - {{name: a, type: anytls, listen: 127.0.0.1, port: {}, password: p}}
+proxy-groups:
+  - {{name: Proxy, type: select, proxies: [DIRECT]}}
+rules: ['MATCH,Proxy']",
+                mixed.port(),
+                anytls.port()
+            ))
+            .try_parse()?;
+            create_components(cwd.path().into(), "cache.db", config, active).await
+        };
+        let old = Arc::new(create(None).await?);
+        assert_eq!(old.start_listeners().await, [""; 0]);
+
+        let echo = TcpEchoServer::start().await?;
+        let target = format!("127.0.0.1:{}", echo.port());
+        let mut http = TcpStream::connect(mixed).await?;
+        http.write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes())
+            .await?;
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            response.push(http.read_u8().await?);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200"));
+        ping(&mut http).await?;
+
+        // Greets without authentication, then sends `command` for `target`.
+        let socks5 = async |command, target: SocketAddr| {
+            let mut stream = TcpStream::connect(mixed).await?;
+            let mut request = BytesMut::from(&[5, 1, 0, 5, command, 0][..]);
+            SocksAddr::from(target).write_buf(&mut request);
+            stream.write_all(&request).await?;
+            let mut reply = [0; 5];
+            stream.read_exact(&mut reply).await?;
+            assert_eq!(reply, [5, 0, 5, 0, 0]);
+            let bound = SocksAddr::read_from(&mut stream).await?;
+            anyhow::Ok((stream, bound.must_into_socket_addr()))
+        };
+        let socks_echo = TcpEchoServer::start().await?;
+        let (mut socks, _) =
+            socks5(1, ([127, 0, 0, 1], socks_echo.port()).into()).await?;
+        ping(&mut socks).await?;
+
+        let (mut udp_control, relay) = socks5(3, ([0, 0, 0, 0], 0).into()).await?;
+        let server = UdpSocket::bind("127.0.0.1:0").await?;
+        let client = UdpSocket::bind("127.0.0.1:0").await?;
+        let request = encode_datagram(b"hello", &server.local_addr()?.into());
+        client.send_to(&request, relay).await?;
+        let mut buf = [0; 64];
+        let (len, from) = server.recv_from(&mut buf).await?;
+        server.send_to(&buf[..len], from).await?;
+        let len = client.recv(&mut buf).await?;
+        assert_eq!(decode_datagram(&buf[..len])?.1, b"hello");
+
+        let anytls_echo = TcpEchoServer::start().await?;
+        let config: crate::config::internal::proxy::OutboundAnytls =
+            serde_yaml::from_str(&format!(
+                "{{name: c, server: 127.0.0.1, port: {}, password: p, \
+                 skip-cert-verify: true}}",
+                anytls.port()
+            ))?;
+        let session = crate::session::Session {
+            destination: SocketAddr::from(([127, 0, 0, 1], anytls_echo.port()))
+                .into(),
+            ..Default::default()
+        };
+        let mut anytls = crate::proxy::anytls::Handler::try_from(config)?
+            .connect_stream(&session, old.dns_resolver.clone())
+            .await?
+            .io;
+        ping(&mut anytls).await?;
+
+        let new = create(Some(&old)).await?;
+        replace_and_wait_for_drop(&new, old).await?;
+
+        assert_eq!(udp_control.read(&mut buf).await?, 0);
+        ping(&mut http).await?;
+        ping(&mut socks).await?;
+        ping(&mut anytls).await?;
+
+        new.stop_listeners().await;
+        new.statistics_manager.stop().await;
         Ok(())
     }
 
@@ -793,30 +921,8 @@ rules: ['MATCH,Proxy']",
         let mut silent_http = TcpStream::connect(http_port).await?;
         let mut silent_mixed = TcpStream::connect(mixed_port).await?;
 
-        let weak_components = Arc::downgrade(&old);
-        let weak_outbounds = Arc::downgrade(&old.outbound_manager);
-        let weak_resolver = Arc::downgrade(&old.dns_resolver);
-        let weak_router = Arc::downgrade(&old.router);
-        let weak_dispatcher = Arc::downgrade(&old.dispatcher);
-        let weak_inbounds = Arc::downgrade(&old.inbound_manager);
-
         let new = Arc::new(create(Some(&old)).await?);
-        new.replace_listeners(&old).await;
-        old.events.revoke();
-        drop(old);
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while weak_components.strong_count() > 0
-                || weak_outbounds.strong_count() > 0
-                || weak_resolver.strong_count() > 0
-                || weak_router.strong_count() > 0
-                || weak_dispatcher.strong_count() > 0
-                || weak_inbounds.strong_count() > 0
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
+        replace_and_wait_for_drop(&new, old).await?;
 
         assert_socket_closed(&mut http_ka).await?;
         assert_socket_closed(&mut mixed_ka).await?;
@@ -831,10 +937,11 @@ rules: ['MATCH,Proxy']",
         Ok(())
     }
 
-    /// Graceful HTTP shutdown on reload must let an in-flight streaming
-    /// response finish cleanly before closing the keep-alive connection.
+    /// Graceful HTTP shutdown on reload must let in-flight requests, streaming
+    /// or still waiting for response headers, finish cleanly before closing
+    /// their connections, without holding the replaced configuration.
     #[tokio::test]
-    async fn in_flight_http_response_finishes_across_reload_then_closes()
+    async fn in_flight_http_requests_finish_across_reload_then_close()
     -> anyhow::Result<()> {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
@@ -898,16 +1005,24 @@ rules: ['MATCH,Proxy']",
         streaming.read_exact(&mut first_half).await?;
         assert_eq!(&first_half, b"hello");
 
-        let weak_components = Arc::downgrade(&old);
-        let weak_outbounds = Arc::downgrade(&old.outbound_manager);
-        let weak_resolver = Arc::downgrade(&old.dns_resolver);
-        let weak_router = Arc::downgrade(&old.router);
-        let weak_dispatcher = Arc::downgrade(&old.dispatcher);
-        let weak_inbounds = Arc::downgrade(&old.inbound_manager);
+        let slow_origin = TcpListener::bind("127.0.0.1:0").await?;
+        let slow_addr = slow_origin.local_addr()?;
+        let mut waiting = TcpStream::connect(mixed_port).await?;
+        waiting
+            .write_all(
+                format!(
+                    "GET http://{slow_addr}/ HTTP/1.1\r\nHost: {slow_addr}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let (mut slow_upstream, _) =
+            tokio::time::timeout(Duration::from_secs(3), slow_origin.accept())
+                .await??;
+        read_http_headers(&mut slow_upstream).await?;
+
         let new = Arc::new(create(Some(&old)).await?);
-        new.replace_listeners(&old).await;
-        old.events.revoke();
-        drop(old);
+        replace_and_wait_for_drop(&new, old).await?;
 
         let _ = resume_tx.send(());
         let mut second_half = [0u8; 5];
@@ -918,20 +1033,18 @@ rules: ['MATCH,Proxy']",
         .await??;
         assert_eq!(&second_half, b"world");
         assert_socket_closed(&mut streaming).await?;
-        tokio::time::timeout(Duration::from_secs(3), origin_task).await??;
 
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while weak_components.strong_count() > 0
-                || weak_outbounds.strong_count() > 0
-                || weak_resolver.strong_count() > 0
-                || weak_router.strong_count() > 0
-                || weak_dispatcher.strong_count() > 0
-                || weak_inbounds.strong_count() > 0
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
+        slow_upstream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        let headers = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_http_headers(&mut waiting),
+        )
+        .await??;
+        assert!(headers.starts_with(b"HTTP/1.1 200"));
+        assert_socket_closed(&mut waiting).await?;
+        tokio::time::timeout(Duration::from_secs(3), origin_task).await??;
 
         new.stop_listeners().await;
         new.statistics_manager.stop().await;

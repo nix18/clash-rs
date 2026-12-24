@@ -151,6 +151,7 @@ impl InboundHandlerTrait for MixedInbound {
                                 socket,
                                 dispatcher,
                                 authenticator,
+                                stopped,
                             )
                             .await;
                         }
