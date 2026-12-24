@@ -20,6 +20,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{instrument, trace, warn};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -137,16 +138,18 @@ async fn handshake(
     Ok((buf[1], dst))
 }
 
-/// Records the connection as failed if it ends with an error.
-#[instrument(skip(sess, s, dispatcher, authenticator))]
+/// Records the connection as failed if it ends with an error. `stopped` is
+/// cancelled with the listener and ends UDP associations.
+#[instrument(skip(sess, s, dispatcher, authenticator, stopped))]
 pub async fn handle_tcp(
     sess: &mut Session,
     s: TcpStream,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
+    stopped: CancellationToken,
 ) -> io::Result<()> {
     let stats = dispatcher.statistics_manager();
-    let result = serve(sess, s, dispatcher, authenticator).await;
+    let result = serve(sess, s, dispatcher, authenticator, stopped).await;
     if let Err(err) = &result {
         stats.record_failed_connection(sess, err);
     }
@@ -158,6 +161,7 @@ async fn serve(
     mut s: TcpStream,
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
+    stopped: CancellationToken,
 ) -> io::Result<()> {
     let mut buf = BytesMut::new();
     let accepted = std::time::Instant::now();
@@ -230,9 +234,12 @@ async fn serve(
                 s.peer_addr()?.ip(),
             ));
 
+            let dispatcher_cloned = dispatcher.clone();
+
             tokio::spawn(async move {
-                let handle = dispatcher.dispatch_datagram(sess, Box::new(udp)).await;
-                drop(dispatcher);
+                let handle = dispatcher_cloned
+                    .dispatch_datagram(sess, Box::new(udp))
+                    .await;
                 close_listener.await.ok();
                 handle.send(0).ok();
             });
@@ -240,12 +247,19 @@ async fn serve(
             s.write_all(&buf[..]).await?;
 
             buf.resize(1, 0);
-            match s.read(&mut buf[..]).await {
-                Ok(_) => {
-                    trace!("UDP association finished, closing");
-                }
-                Err(e) => {
-                    warn!("SOCKS client closed connection: {}", e);
+            tokio::select! {
+                result = s.read(&mut buf[..]) => match result {
+                    Ok(_) => {
+                        trace!("UDP association finished, closing");
+                    }
+                    Err(e) => {
+                        warn!("SOCKS client closed connection: {}", e);
+                    }
+                },
+                // Its packets may go to new destinations, so it must not
+                // outlive the config.
+                () = stopped.cancelled() => {
+                    trace!("listener stopped, closing UDP association");
                 }
             }
 
