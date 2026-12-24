@@ -45,12 +45,13 @@ use std::{io, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use wind_core::{FlowContext, hooks::Protocol, rule::NetworkType};
 use wind_naive::{NaiveOutbound, NaiveOutboundOpts, SocketPolicy};
 
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
+    common::io::Guarded,
     proxy::{Connected, ConnectedDatagram, ConnectedStream, ProxyError},
     session::{ProxyName, Session},
 };
@@ -133,18 +134,24 @@ pub struct Handler {
     #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
     policy_engines: PolicyEngines,
     cancel: CancellationToken,
+    /// Cancels `cancel` once both this handler and every active TCP/UDP
+    /// session it created have been dropped.
+    shutdown: Arc<DropGuard>,
     /// Guards the one-shot unpinned-server warning.
     dns_checked: std::sync::Once,
 }
 
 impl Handler {
     pub fn new(opts: HandlerOptions) -> Self {
+        let cancel = CancellationToken::new();
+        let shutdown = Arc::new(cancel.clone().drop_guard());
         Self {
             opts,
             outbound: EngineCell::default(),
             #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
             policy_engines: Default::default(),
-            cancel: CancellationToken::new(),
+            cancel,
+            shutdown,
             dns_checked: std::sync::Once::new(),
         }
     }
@@ -365,14 +372,6 @@ impl std::fmt::Debug for Handler {
     }
 }
 
-impl Drop for Handler {
-    fn drop(&mut self) {
-        // Dropping a replaced proxy intentionally ends its TCP and UDP
-        // sessions.
-        self.cancel.cancel();
-    }
-}
-
 impl DialWithConnector for Handler {}
 
 #[async_trait]
@@ -420,7 +419,10 @@ impl OutboundHandler for Handler {
         .map_err(timed_out)
         .flatten()
         .inspect_err(|_| engine.dial_failed())?;
-        Ok(Connected::new(Box::new(io), self))
+        Ok(Connected::new(
+            Box::new(Guarded::new(io, self.shutdown.clone())),
+            self,
+        ))
     }
 
     async fn connect_datagram(
@@ -445,6 +447,7 @@ impl OutboundHandler for Handler {
                 sess,
                 deadline,
                 self.cancel.child_token(),
+                self.shutdown.clone(),
             )),
             self,
         ))
@@ -738,6 +741,32 @@ mod dns_tests {
             )
             .await
             .is_none()
+        );
+    }
+
+    #[test]
+    fn dropping_handler_cancels_only_after_active_session_guards_drop() {
+        let handler = handler("proxy.example");
+        let child = handler.cancel.child_token();
+        let tcp_guard = handler.shutdown.clone();
+        let udp_guard = handler.shutdown.clone();
+
+        drop(handler);
+        assert!(
+            !child.is_cancelled(),
+            "handler drop must not cancel while TCP and UDP sessions stay open"
+        );
+
+        drop(tcp_guard);
+        assert!(
+            !child.is_cancelled(),
+            "handler drop must not cancel while a UDP session stays open"
+        );
+
+        drop(udp_guard);
+        assert!(
+            child.is_cancelled(),
+            "cancellation must trigger once the handler and all sessions drop"
         );
     }
 

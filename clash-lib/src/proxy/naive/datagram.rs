@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use super::CachedEngine;
 use tokio::sync::mpsc;
-use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::AbortOnDropHandle,
+};
 use wind_core::udp::{UdpPacket as WindPacket, UdpStream};
 
 use crate::{
@@ -15,6 +18,7 @@ pub(super) fn new_datagram(
     sess: &Session,
     deadline: tokio::time::Instant,
     cancel: CancellationToken,
+    shutdown: Arc<DropGuard>,
 ) -> ChannelDatagram<WindPacket, WindPacket> {
     let (tx, send_rx) = mpsc::channel(32);
     let (recv_tx, rx) = mpsc::channel(32);
@@ -56,5 +60,5 @@ pub(super) fn new_datagram(
         },
         move |packet| Some(udp_reply(packet, local_addr.clone())),
     )
-    .with_guard(task)
+    .with_guard((task, shutdown))
 }
