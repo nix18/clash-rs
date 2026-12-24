@@ -546,7 +546,7 @@ impl ClashMcp {
             .skip(offset)
             .take(limit)
             .map(|(i, r)| {
-                let mut v = to_json(&r.as_map()).unwrap_or_default();
+                let mut v = to_json(&r.info()).unwrap_or_default();
                 redact_rule(&mut v, "type", "payload");
                 v["index"] = i.into();
                 v
@@ -597,7 +597,7 @@ impl ClashMcp {
                 let (t, r) = c.router.match_route(&mut sess).await;
                 let rule = match r {
                     Some(r) => {
-                        let mut rule = to_json(&r.as_map())?;
+                        let mut rule = to_json(&r.info())?;
                         redact_rule(&mut rule, "type", "payload");
                         rule
                     }
@@ -677,12 +677,12 @@ impl ClashMcp {
             resolver
                 .resolve_v6(&args.name, false)
                 .await
-                .map(|ip| ip.map(|ip| ip.to_string()))
+                .map(|ips| ips.first().map(ToString::to_string))
         } else {
             resolver
                 .resolve_v4(&args.name, false)
                 .await
-                .map(|ip| ip.map(|ip| ip.to_string()))
+                .map(|ips| ips.first().map(ToString::to_string))
         };
         match res {
             Ok(ip) => ok(json!({
@@ -878,7 +878,7 @@ impl ClashMcp {
     async fn list_proxy_providers(&self) -> Result<CallToolResult, ErrorData> {
         let mut providers = Vec::new();
         for (name, provider) in self.comps().outbound_manager.get_proxy_providers() {
-            let info = to_json(&provider.as_map().await)?;
+            let info = to_json(&provider.info().await)?;
             providers.push(json!({
                 "name": name,
                 "type": info["type"],
@@ -1516,6 +1516,8 @@ async fn resolver_echo(
             .resolve_v4(RESOLVER_ECHO, false)
             .await
             .map_err(|e| e.to_string())?
+            .first()
+            .copied()
             .map(IpAddr::V4)
             .ok_or_else(|| "no answer".to_owned());
     }
@@ -1694,7 +1696,7 @@ mod tests {
             ..Default::default()
         };
         let snapshot = json!({
-            "metadata": sess.as_map(),
+            "metadata": sess.metadata(),
             "rule": "Domain",
             "rulePayload": "example.org",
         });

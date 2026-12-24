@@ -21,12 +21,11 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tracing::{Instrument, enabled, error, trace, trace_span, warn};
 
 use crate::{
-    Error,
     app::dns::ThreadSafeDNSResolver,
     proxy::{
         AnyDatagram,
         datagram::UdpPacket,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::{DirectConnector, RemoteConnector},
     },
     session::{Session, SocksAddr},
 };
@@ -40,7 +39,7 @@ pub struct WireguardTunnel {
     peer: Mutex<Tunn>,
     pub(crate) endpoint: SocketAddr,
     /// The proxies that carry the tunnel.
-    pub(crate) dialer_chain: Vec<String>,
+    pub(crate) dialer_chain: Vec<crate::session::ProxyName>,
     allowed_ips: Vec<IpNet>,
     reserved_bits: [u8; 3],
 
@@ -81,7 +80,7 @@ impl WireguardTunnel {
         resolver: ThreadSafeDNSResolver,
         connector: Option<Arc<dyn RemoteConnector>>,
         sess: &Session,
-    ) -> Result<(Self, SplitStream<AnyDatagram>), Error> {
+    ) -> std::io::Result<(Self, SplitStream<AnyDatagram>)> {
         let peer = Tunn::new(
             config.private_key,
             config.endpoint_public_key,
@@ -93,7 +92,7 @@ impl WireguardTunnel {
 
         let remote_endpoint = config.remote_endpoint;
 
-        let connector = connector.unwrap_or(GLOBAL_DIRECT_CONNECTOR.clone());
+        let connector = connector.unwrap_or(Arc::new(DirectConnector));
         let udp = connector
             .connect_datagram(
                 resolver,
@@ -147,7 +146,7 @@ impl WireguardTunnel {
         &self,
         packet: &[u8],
         send_buf: &mut [u8],
-    ) -> Result<(), Error> {
+    ) -> std::io::Result<()> {
         trace_ip_packet("Sending IP packet", packet);
 
         let encrypted = match self.peer().encapsulate(packet, send_buf) {

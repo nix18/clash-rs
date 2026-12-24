@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     net::SocketAddr,
-    sync::{Arc, LazyLock, Weak},
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::sync::RwLock;
@@ -17,7 +17,7 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::OutboundInterface,
     },
-    common::errors::new_io_error,
+    common::errors::ProxyError,
     config::internal::proxy::PROXY_GLOBAL,
     proxy::{
         AnyOutboundHandler, Connected, ConnectedDatagram, ConnectedStream,
@@ -47,21 +47,10 @@ pub trait RemoteConnector: Send + Sync + Debug {
     ) -> std::io::Result<ConnectedDatagram>;
 }
 
+/// How a proxy reaches its own server. Rules and groups use the DIRECT
+/// outbound instead.
 #[derive(Debug)]
 pub struct DirectConnector;
-
-impl DirectConnector {
-    pub fn new() -> Self {
-        Self
-    }
-}
-
-pub static GLOBAL_DIRECT_CONNECTOR: LazyLock<Arc<dyn RemoteConnector>> =
-    LazyLock::new(global_direct_connector);
-
-fn global_direct_connector() -> Arc<dyn RemoteConnector> {
-    Arc::new(DirectConnector::new())
-}
 
 #[async_trait]
 impl RemoteConnector for DirectConnector {
@@ -73,31 +62,26 @@ impl RemoteConnector for DirectConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedStream> {
-        let addrs: Vec<SocketAddr> = if let Some(ip) =
-            crate::app::dns::parse_ip_literal(address)
-        {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            let resolver = proxy_server_resolver(&resolver);
-            let ips = resolver
-                .resolve_all(address, false)
-                .await
-                .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?;
-            if ips.is_empty() {
-                let ip = resolver
-                    .resolve(address, false)
-                    .await
-                    .map_err(|v| new_io_error(format!("can't resolve dns: {v}")))?
-                    .ok_or(new_io_error("no dns result"))?;
+        let addrs: Vec<SocketAddr> =
+            if let Some(ip) = crate::app::dns::parse_ip_literal(address) {
                 vec![SocketAddr::new(ip, port)]
             } else {
-                ips.into_iter()
-                    .map(|ip| SocketAddr::new(ip, port))
-                    .collect()
-            }
-        };
+                let resolver = proxy_server_resolver(&resolver);
+                let ips = resolver.resolve_all(address, false).await?;
+                if ips.is_empty() {
+                    let ip = resolver
+                        .resolve(address, false)
+                        .await?
+                        .ok_or(ProxyError::TargetResolution)?;
+                    vec![SocketAddr::new(ip, port)]
+                } else {
+                    ips.into_iter()
+                        .map(|ip| SocketAddr::new(ip, port))
+                        .collect()
+                }
+            };
 
-        new_tcp_stream_happy_eyeballs(&addrs, iface, so_mark)
+        new_tcp_stream_happy_eyeballs(futures::stream::iter(addrs), iface, so_mark)
             .await
             .map(|x| Connected::direct(Box::new(x) as _))
     }
@@ -211,7 +195,7 @@ impl RemoteConnector for ProxyConnector {
             attempted_proxies: self.attempted_proxies.clone(),
             ..hop_session(Network::Tcp, destination, iface, so_mark)
         };
-        sess.record_proxy_attempt(self.proxy.as_ref(), None);
+        sess.record_proxy_attempt(self.proxy.as_ref());
 
         trace!(
             "proxy connector `{}` connecting to {}:{}",
@@ -246,7 +230,7 @@ impl RemoteConnector for ProxyConnector {
             attempted_proxies: self.attempted_proxies.clone(),
             ..hop_session(Network::Udp, destination, iface, so_mark)
         };
-        sess.record_proxy_attempt(self.proxy.as_ref(), None);
+        sess.record_proxy_attempt(self.proxy.as_ref());
         match &self.connector {
             Some(connector) => {
                 self.proxy
@@ -340,7 +324,10 @@ impl DialerConnector {
         dialling.push(self.owner.clone());
 
         let proxy = self.find().await.ok_or_else(|| {
-            new_io_error(format!("dialer-proxy {} not found", self.name))
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("dialer-proxy {} not found", self.name),
+            )
         })?;
         // Checked before connecting: a proxy may hold a lock while it dials.
         let mut next = Some(proxy.clone());
@@ -352,10 +339,13 @@ impl DialerConnector {
             };
         }
         if looped {
-            return Err(new_io_error(format!(
-                "dialer-proxy {} of {} is part of a loop",
-                self.name, self.owner
-            )));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "dialer-proxy {} of {} is part of a loop",
+                    self.name, self.owner
+                ),
+            ));
         }
         DIALLING.scope(dialling, connect(proxy)).await
     }
@@ -406,7 +396,8 @@ impl RemoteConnector for DialerConnector {
 mod tests {
     use super::*;
     use crate::{
-        app::dns::MockClashResolver, config::internal::proxy::PROXY_DIRECT,
+        app::dns::{DnsError, MockClashResolver},
+        config::internal::proxy::PROXY_DIRECT,
         proxy::direct,
     };
 
@@ -429,9 +420,15 @@ mod tests {
         ] {
             let resolver = move |answers: bool| {
                 let mut resolver = MockClashResolver::new();
-                resolver.expect_resolve_all().returning(move |_, _| {
-                    anyhow::ensure!(answers, "the wrong resolver");
-                    Ok(vec![addr.ip()])
+                let allowed =
+                    move || answers.then_some(()).ok_or(DnsError::NoNameserver);
+                resolver
+                    .expect_resolve_all()
+                    .returning(move |_, _| allowed().map(|()| vec![addr.ip()]));
+                // DIRECT asks for each family by itself.
+                resolver.expect_ipv6().return_const(false);
+                resolver.expect_resolve_v4().returning(move |_, _| {
+                    allowed().map(|()| vec![std::net::Ipv4Addr::LOCALHOST])
                 });
                 resolver
             };

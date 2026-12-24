@@ -9,6 +9,8 @@ use http::{HeaderMap, HeaderValue, StatusCode, Uri, header, uri::Authority};
 use tower_http::cors::{AllowOrigin, Any};
 use tracing::warn;
 
+use crate::app::api::handlers::ApiError;
+
 /// Browser origins allowed to use the controller. Requests without an
 /// `Origin` header come from non-browser clients and are not restricted here.
 #[derive(Debug, Default)]
@@ -134,6 +136,18 @@ impl RequestGuard {
         {
             return Err("forbidden origin");
         }
+        // Browsers send no Origin for an image, frame or link, which can still
+        // call GET endpoints that have side effects. Only pages made for people
+        // may be opened from elsewhere.
+        let is =
+            |name: &str, value: &str| headers.get(name).is_some_and(|v| v == value);
+        if !self.policy.any
+            && !headers.contains_key(header::ORIGIN)
+            && is("sec-fetch-site", "cross-site")
+            && !(is("sec-fetch-dest", "document") && is_page(uri.path()))
+        {
+            return Err("forbidden cross-site request");
+        }
         Ok(())
     }
 
@@ -161,8 +175,13 @@ pub async fn guard_request(
 ) -> Response {
     match guard.check(req.headers(), req.uri()) {
         Ok(()) => next.run(req).await,
-        Err(msg) => (StatusCode::FORBIDDEN, msg).into_response(),
+        Err(msg) => ApiError::new(StatusCode::FORBIDDEN, msg).into_response(),
     }
+}
+
+/// The dashboard and the MCP consent page, which web clients link to.
+fn is_page(path: &str) -> bool {
+    matches!(path, "/ui" | "/oauth/authorize") || path.starts_with("/ui/")
 }
 
 fn origin_uri(origin: &HeaderValue) -> Option<Uri> {
@@ -214,6 +233,7 @@ fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderName;
 
     const EVIL: &str = "https://evil.example";
 
@@ -286,6 +306,36 @@ mod tests {
         assert!(
             check_on(false, Some(cfg), true, h, Some("http://localhost:1")).is_err()
         );
+    }
+
+    #[test]
+    fn cross_site_requests_without_an_origin_only_open_pages()
+    -> Result<(), http::header::InvalidHeaderValue> {
+        for (secret, site, dest, path, allowed) in [
+            (false, "cross-site", "image", "/ui/", false),
+            (false, "cross-site", "image", "/proxies/p/delay", false),
+            (false, "cross-site", "document", "/proxies/p/delay", false),
+            (false, "cross-site", "document", "/uix", false),
+            (false, "cross-site", "document", "/ui", true),
+            (false, "cross-site", "document", "/ui/", true),
+            (false, "cross-site", "document", "/oauth/authorize", true),
+            (false, "cross-site", "iframe", "/oauth/authorize", false),
+            (false, "none", "document", "/proxies/p/delay", true),
+            (false, "same-origin", "image", "/ui/logo.svg", true),
+            (false, "same-site", "empty", "/proxies", true),
+            (true, "cross-site", "image", "/proxies", true),
+        ] {
+            let policy = OriginPolicy::new(None, secret);
+            let headers = HeaderMap::from_iter([
+                (header::HOST, HeaderValue::from_static("127.0.0.1:9090")),
+                (HeaderName::from_static("sec-fetch-site"), site.parse()?),
+                (HeaderName::from_static("sec-fetch-dest"), dest.parse()?),
+            ]);
+            let result = RequestGuard::new(Arc::new(policy), true, secret)
+                .check(&headers, &Uri::from_static(path));
+            assert_eq!(result.is_ok(), allowed, "{site} {dest} {path} {secret}");
+        }
+        Ok(())
     }
 
     #[test]

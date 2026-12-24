@@ -6,7 +6,7 @@ use crate::{
     Dispatcher,
     common::auth::ThreadSafeAuthenticator,
     proxy::{
-        inbound::InboundHandlerTrait,
+        inbound::{InboundHandlerTrait, Serving},
         utils::{AllowLan, TcpAcceptor},
     },
     session::{Network, Session, Type},
@@ -17,7 +17,7 @@ use std::{net::SocketAddr, sync::Arc};
 pub use stream::handle_tcp;
 use tracing::info;
 
-use crate::common::errors::new_io_error;
+use crate::common::errors::ProxyError;
 pub use datagram::{decode_datagram, encode_datagram};
 
 pub struct SocksInbound {
@@ -62,32 +62,34 @@ impl InboundHandlerTrait for SocksInbound {
         false
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
         let acceptor =
             TcpAcceptor::bind(self.addr, self.allow_lan.clone(), "socks")?;
 
-        loop {
-            let (socket, src_addr) = acceptor.accept().await;
+        Ok(Box::pin(async move {
+            loop {
+                let (socket, src_addr) = acceptor.accept().await;
 
-            let mut sess = Session {
-                network: Network::Tcp,
-                typ: Type::Socks5,
-                source: src_addr,
-                so_mark: self.fw_mark,
+                let mut sess = Session {
+                    network: Network::Tcp,
+                    typ: Type::Socks5,
+                    source: src_addr,
+                    so_mark: self.fw_mark,
 
-                ..Default::default()
-            };
+                    ..Default::default()
+                };
 
-            let dispatcher = self.dispatcher.clone();
-            let authenticator = self.authenticator.clone();
+                let dispatcher = self.dispatcher.clone();
+                let authenticator = self.authenticator.clone();
 
-            tokio::spawn(async move {
-                handle_tcp(&mut sess, socket, dispatcher, authenticator).await
-            });
-        }
+                tokio::spawn(async move {
+                    handle_tcp(&mut sess, socket, dispatcher, authenticator).await
+                });
+            }
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
-        Err(new_io_error("UDP is not supported"))
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
+        Err(ProxyError::Unsupported("UDP".into()).into())
     }
 }

@@ -5,7 +5,7 @@ use crate::{
         dns::ThreadSafeDNSResolver,
         profile::ThreadSafeCacheFile,
         remote_content_manager::{
-            ProxyHealth,
+            DelayHistory, ProxyHealth, UrlHealth,
             healthcheck::HealthCheck,
             providers::{
                 ProviderVehicleType, ThreadSafeProviderVehicle, file_vehicle,
@@ -21,17 +21,16 @@ use crate::{
         PROXY_DIRECT, PROXY_GLOBAL, PROXY_REJECT,
     },
     proxy::{
-        AnyOutboundHandler, OutboundHandler, Plugins, fallback,
-        group::{Group, smart},
+        AnyOutboundHandler, OutboundHandler, Plugins, ProxyInfo, fallback,
+        group::{Group, GroupInfo, smart},
         loadbalance, reject, relay,
         selector::{self, SelectorControl, ThreadSafeSelectorControl},
         urltest,
         utils::{DialerConnector, OutboundHandlerRegistry},
     },
 };
-use anyhow::Result;
-use erased_serde::Serialize;
 use hyper::Uri;
+use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -72,6 +71,35 @@ pub(crate) struct OutboundManagerOptions {
 static DEFAULT_LATENCY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
 
 pub type ThreadSafeOutboundManager = Arc<OutboundManager>;
+
+/// A proxy or group in API responses.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ProxyEntry {
+    #[serde(flatten)]
+    group: Option<GroupInfo>,
+    #[serde(flatten)]
+    plain: Option<ProxyInfo>,
+    id: Uuid,
+    name: String,
+    #[serde(rename = "type")]
+    typ: String,
+    udp: bool,
+    alive: bool,
+    history: Vec<DelayHistory>,
+    /// Dashboards read the delays of each group's test URL from here.
+    extra: HashMap<String, UrlHealth>,
+    // Mihomo fields that keep their default here.
+    uot: bool,
+    xudp: bool,
+    tfo: bool,
+    mptcp: bool,
+    smux: bool,
+    interface: &'static str,
+    dialer_proxy: &'static str,
+    routing_mark: u32,
+    provider_name: &'static str,
+}
 
 /// Init process:
 /// 1. Load all plaint outbounds from config using the unbounded function
@@ -227,88 +255,36 @@ impl OutboundManager {
     }
 
     /// Get all proxies in the manager, excluding those in providers.
-    pub async fn get_proxies(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
-        let mut r = HashMap::new();
-
+    pub async fn get_proxies(&self) -> HashMap<String, ProxyEntry> {
         // Snapshot the registry without holding the lock across async calls.
-        let handlers: Vec<(String, AnyOutboundHandler)> = self
-            .registry
-            .read()
-            .await
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        for (k, v) in handlers {
-            let mut m = if let Some(g) = v.try_as_group_handler() {
-                g.as_map().await
-            } else if let Some(p) = v.try_as_plain_handler() {
-                p.as_map().await
-            } else {
-                HashMap::new()
-            };
-
-            self.apply_common_proxy_fields(&mut m, &v, &k).await;
-
-            r.insert(k.clone(), Box::new(m) as _);
+        let handlers: Vec<AnyOutboundHandler> =
+            self.registry.read().await.values().cloned().collect();
+        let mut proxies = HashMap::new();
+        for proxy in handlers {
+            proxies.insert(proxy.name().to_owned(), self.get_proxy(&proxy).await);
         }
-
-        r
+        proxies
     }
 
-    pub async fn get_proxy(
-        &self,
-        proxy: &AnyOutboundHandler,
-    ) -> HashMap<String, Box<dyn Serialize + Send>> {
-        let mut r = if let Some(g) = proxy.try_as_group_handler() {
-            g.as_map().await
-        } else if let Some(p) = proxy.try_as_plain_handler() {
-            p.as_map().await
-        } else {
-            HashMap::new()
-        };
-        self.apply_common_proxy_fields(&mut r, proxy, proxy.name())
-            .await;
-
-        r
-    }
-
-    pub(crate) async fn proxy_health_status(
-        &self,
-        proxy: &AnyOutboundHandler,
-    ) -> Option<bool> {
-        let effective = crate::app::dispatcher::active_chain(proxy).await.pop()?;
-        self.proxy_health.observed_alive(&effective).await
-    }
-
-    async fn apply_common_proxy_fields(
-        &self,
-        m: &mut HashMap<String, Box<dyn Serialize + Send>>,
-        proxy: &AnyOutboundHandler,
-        name: &str,
-    ) {
+    pub async fn get_proxy(&self, proxy: &AnyOutboundHandler) -> ProxyEntry {
         let (alive, history, extra) =
             self.proxy_health.alive_and_history(proxy).await;
-        let support_udp = proxy.support_udp().await;
-
-        let id = Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes());
-        m.insert("id".to_string(), Box::new(id.to_string()));
-        m.insert("history".to_string(), Box::new(history));
-        m.insert("alive".to_string(), Box::new(alive));
-        m.insert("name".to_string(), Box::new(name.to_owned()));
-        m.insert("type".to_string(), Box::new(proxy.proto().to_string()));
-        m.insert("udp".to_string(), Box::new(support_udp));
-        m.insert("uot".to_string(), Box::new(false));
-        m.insert("xudp".to_string(), Box::new(false));
-        m.insert("tfo".to_string(), Box::new(false));
-        m.insert("mptcp".to_string(), Box::new(false));
-        m.insert("smux".to_string(), Box::new(false));
-        m.insert("interface".to_string(), Box::new(""));
-        m.insert("dialer-proxy".to_string(), Box::new(""));
-        m.insert("routing-mark".to_string(), Box::new(0));
-        m.insert("provider-name".to_string(), Box::new(""));
-        // Dashboards read the delays of each group's test URL from here.
-        m.insert("extra".to_string(), Box::new(extra));
+        let name = proxy.name();
+        ProxyEntry {
+            group: match proxy.try_as_group_handler() {
+                Some(group) => Some(group.info().await),
+                None => None,
+            },
+            plain: proxy.try_as_plain_handler().map(|plain| plain.info()),
+            id: Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()),
+            name: name.to_owned(),
+            typ: proxy.proto().to_string(),
+            udp: proxy.support_udp().await,
+            alive,
+            history,
+            extra,
+            ..Default::default()
+        }
     }
 
     /// Wraps [`ProxyHealth::check`] so that `proxy_health` is not exposed.
@@ -339,6 +315,13 @@ impl OutboundManager {
 
     pub(crate) fn unified_delay(&self) -> &std::sync::atomic::AtomicBool {
         &self.proxy_health.unified_delay
+    }
+
+    /// The mark for connections that no listener accepted.
+    pub(crate) fn routing_mark(
+        &self,
+    ) -> Option<crate::common::socket_mark::SocketMark> {
+        self.proxy_health.fw_mark
     }
 
     pub fn get_proxy_providers(&self) -> HashMap<String, ArcProxyProvider> {
@@ -387,7 +370,7 @@ impl OutboundManager {
                     .into_handler(Some(cwd), plugins)
                     .unwrap_or_else(|e| {
                         error!("outbound {name} rejects all traffic: {e}");
-                        Arc::new(reject::Handler::new(&name))
+                        Arc::new(reject::Handler::new(name))
                     })
             })
             .collect()
@@ -451,7 +434,7 @@ impl OutboundManager {
 
         let global = selector::Handler::new(
             Group {
-                name: PROXY_GLOBAL.to_owned(),
+                name: PROXY_GLOBAL.into(),
                 providers,
                 ..Default::default()
             },
@@ -501,7 +484,7 @@ impl OutboundManager {
         for outbound_group in outbound_groups.iter() {
             let name = outbound_group.name().to_owned();
             let group = Group {
-                name: name.clone(),
+                name: name.as_str().into(),
                 icon: outbound_group.icon().cloned(),
                 test_url: outbound_group.health_check().url.map(str::to_owned),
                 providers: self.build_group_providers(outbound_group, handlers)?,
@@ -641,12 +624,8 @@ impl OutboundManager {
         // consistent with plain outbounds.
         let provider_cwd = PathBuf::from(&cwd);
         let make_proxy_set_provider =
-            move |name: &str,
-                  vehicle: ThreadSafeProviderVehicle,
-                  interval_secs: u64,
-                  hc: HealthCheck|
-                  -> Result<ArcProxyProvider, Error> {
-                ProxySetProvider::new(
+            move |name: &str, vehicle, interval_secs, hc| -> ArcProxyProvider {
+                Arc::new(ProxySetProvider::new(
                     name.to_owned(),
                     Duration::from_secs(interval_secs),
                     vehicle,
@@ -654,11 +633,7 @@ impl OutboundManager {
                     Some(registry.clone()),
                     Some(provider_cwd.clone()),
                     plugins.clone(),
-                )
-                .map(|p| Arc::new(p) as ArcProxyProvider)
-                .map_err(|x| {
-                    Error::InvalidConfig(format!("invalid provider config: {x}"))
-                })
+                ))
             };
 
         // Downloaded through a group, so loaded once the groups are.
@@ -727,7 +702,7 @@ impl OutboundManager {
             );
 
             let provider =
-                make_proxy_set_provider(&name, vehicle, interval_secs, hc)?;
+                make_proxy_set_provider(&name, vehicle, interval_secs, hc);
             provider_registry.insert(name, provider);
         }
 
@@ -903,9 +878,9 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("no group {group}"))?;
             let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
             let stream = group.connect_stream(&sess, resolver.clone()).await?;
-            assert_eq!(stream.chain, expected);
+            assert_eq!(stream.names(), expected);
             let datagram = group.connect_datagram(&sess, resolver).await?;
-            assert_eq!(datagram.chain, expected);
+            assert_eq!(datagram.names(), expected);
         }
         Ok(())
     }
@@ -1070,12 +1045,12 @@ mod tests {
                     .ok_or_else(|| anyhow::anyhow!("no group {name}"))?;
                 let resolver: ThreadSafeDNSResolver = Arc::new(NoopResolver);
                 let stream = group.connect_stream(&sess, resolver.clone()).await?;
-                assert_eq!(stream.chain, expected, "{kind}");
+                assert_eq!(stream.names(), expected, "{kind}");
                 assert_eq!(group.support_udp().await, udp, "{kind}");
                 let datagram = group.connect_datagram(&sess, resolver).await;
                 assert_eq!(datagram.is_ok(), udp, "{kind}");
                 if let Ok(datagram) = datagram {
-                    assert_eq!(datagram.chain, expected, "{kind}");
+                    assert_eq!(datagram.names(), expected, "{kind}");
                 }
             }
             let all = serde_json::to_value(mgr.get_proxies().await)?;
@@ -1221,7 +1196,7 @@ mod tests {
     #[tokio::test]
     async fn test_group_healthcheck_url() {
         let mut node1 = MockDummyOutboundHandler::new();
-        node1.expect_name().return_const("node-1".to_owned());
+        node1.expect_identity().return_const("node-1".into());
         let node1 = Arc::new(node1);
         let plain_outbounds: Vec<AnyOutboundHandler> = vec![node1];
         let groups = vec![
@@ -1290,8 +1265,8 @@ mod tests {
     async fn test_get_outbound_finds_provider_proxy() {
         let mut direct_node = MockDummyOutboundHandler::new();
         direct_node
-            .expect_name()
-            .return_const("direct-node".to_owned());
+            .expect_identity()
+            .return_const("direct-node".into());
         let plain_outbounds: Vec<AnyOutboundHandler> = vec![Arc::new(direct_node)];
 
         let mut mgr = OutboundManager::new(OutboundManagerOptions {
@@ -1308,7 +1283,7 @@ mod tests {
             .return_const("sub-provider".to_owned());
         mock_provider.expect_proxies().returning(|| {
             let mut node = MockDummyOutboundHandler::new();
-            node.expect_name().return_const("sub-node-1".to_owned());
+            node.expect_identity().return_const("sub-node-1".into());
             vec![Arc::new(node)]
         });
 
@@ -1364,7 +1339,7 @@ mod tests {
             ))
             .unwrap();
             let mut node = MockDummyOutboundHandler::new();
-            node.expect_name().return_const("node".to_owned());
+            node.expect_identity().return_const("node".into());
             let _manager = OutboundManager::new(OutboundManagerOptions {
                 plain_outbounds: vec![Arc::new(node)],
                 proxy_providers: HashMap::from([(

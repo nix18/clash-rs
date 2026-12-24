@@ -10,7 +10,6 @@ mod io;
 use std::{collections::HashMap, fmt::Debug, path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use tracing::{debug, info};
 
 pub use self::engine::LoadedPlugin;
@@ -25,10 +24,10 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, OutboundHandler, OutboundType, PlainProxyAPIResponse,
-        Plugins,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        Plugins, ProxyError, ProxyInfo,
+        utils::{DirectConnector, RemoteConnector},
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 /// Compiles the plugins a configuration declares. Compiling a large component
@@ -163,13 +162,14 @@ impl Handler {
         let connector = match (self.connector.get().cloned(), &self.cfg.connect_via)
         {
             (Some(c), _) => c,
-            (None, None) => GLOBAL_DIRECT_CONNECTOR.clone(),
+            (None, None) => Arc::new(DirectConnector),
             // Never dial direct in place of a configured upstream.
             (None, Some(via)) => {
-                return Err(std::io::Error::other(format!(
+                return Err(ProxyError::InvalidConfig(format!(
                     "{}: dialer-proxy `{via}` is not available",
                     self.cfg.name
-                )));
+                ))
+                .into());
             }
         };
         Ok(DialerInner {
@@ -197,7 +197,7 @@ impl DialWithConnector for Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.cfg.name
     }
 
@@ -227,7 +227,7 @@ impl OutboundHandler for Handler {
             .connect_stream(dialer, &sess.destination)
             .await?;
         let chain = chain.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok(Connected::via(s, self.name(), chain.unwrap_or_default()))
+        Ok(Connected::via(s, self, chain.unwrap_or_default()))
     }
 
     async fn connect_datagram(
@@ -239,19 +239,18 @@ impl OutboundHandler for Handler {
         let chain = dialer.chain.clone();
         let instance = self.instance().await?;
         if !instance.supports_udp() {
-            return Err(std::io::Error::other(format!(
-                "{}: plugin `{}` does not support UDP",
-                self.cfg.name,
-                self.plugin.name()
-            )));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "{}: plugin `{}` does not support UDP",
+                    self.cfg.name,
+                    self.plugin.name()
+                ),
+            ));
         }
         let d = instance.connect_datagram(dialer).await?;
         let chain = chain.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Ok(Connected::via(
-            Box::new(d),
-            self.name(),
-            chain.unwrap_or_default(),
-        ))
+        Ok(Connected::via(Box::new(d), self, chain.unwrap_or_default()))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -263,18 +262,13 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert(
-            "plugin".to_owned(),
-            Box::new(self.plugin.name().to_owned()) as _,
-        );
-        if let Some(server) = &self.cfg.server {
-            m.insert("server".to_owned(), Box::new(server.clone()) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            plugin: Some(self.plugin.name().into()),
+            server: self.cfg.server.clone(),
+            ..Default::default()
         }
-        m
     }
 }
 

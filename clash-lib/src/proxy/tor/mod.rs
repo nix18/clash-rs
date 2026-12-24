@@ -8,15 +8,15 @@ use arti_client::{StreamPrefs, TorClientConfig};
 use async_trait::async_trait;
 
 use crate::{
-    app::dns::ThreadSafeDNSResolver, common::errors::new_io_error, session::Session,
+    app::dns::ThreadSafeDNSResolver,
+    common::errors::ProxyError,
+    session::{ProxyName, Session},
 };
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
     PlainProxyAPIResponse,
 };
-use erased_serde::Serialize as ErasedSerialize;
-use std::collections::HashMap;
 
 use tor_rtcompat::RuntimeSubstExt as _;
 
@@ -73,7 +73,7 @@ type TorRuntime = tor_rtcompat::CompoundRuntime<
 >;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub interface: Option<String>,
     pub routing_mark: Option<SocketMark>,
 }
@@ -99,7 +99,7 @@ impl Handler {
                 Some(iface) => Some(iface),
                 None if cfg!(target_os = "android") => None,
                 None => {
-                    return Err(crate::Error::Operation(format!(
+                    return Err(crate::Error::InvalidConfig(format!(
                         "tor: could not resolve interface `{name}`"
                     )));
                 }
@@ -118,7 +118,7 @@ impl Handler {
             .config(TorClientConfig::default())
             .bootstrap_behavior(arti_client::BootstrapBehavior::OnDemand)
             .create_unbootstrapped()
-            .map_err(|e| crate::Error::Operation(e.to_string()))?;
+            .map_err(std::io::Error::other)?;
 
         Ok(Self { opts, client })
     }
@@ -128,7 +128,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -159,8 +159,8 @@ impl OutboundHandler for Handler {
                 StreamPrefs::new().any_exit_country(),
             )
             .await
-            .map_err(|x| new_io_error(x.to_string()))?;
-        Ok(Connected::new(Box::new(s), self.name()))
+            .map_err(std::io::Error::other)?;
+        Ok(Connected::new(Box::new(s), self))
     }
 
     async fn connect_datagram(
@@ -168,7 +168,7 @@ impl OutboundHandler for Handler {
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        Err(new_io_error("Tor outbound handler does not support UDP"))
+        Err(ProxyError::Unsupported("UDP over Tor".into()).into())
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -180,9 +180,4 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
-impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        HashMap::new()
-    }
-}
+impl PlainProxyAPIResponse for Handler {}

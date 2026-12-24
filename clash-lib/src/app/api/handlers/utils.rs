@@ -3,6 +3,7 @@ use std::{io, time::Duration};
 use http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 
+use super::ApiError;
 use crate::{
     app::outbound::manager::ThreadSafeOutboundManager,
     proxy::AnyOutboundHandler,
@@ -19,9 +20,9 @@ pub struct TargetQuery {
 }
 
 impl TargetQuery {
-    pub fn session(self) -> Result<Session, (StatusCode, String)> {
+    pub fn session(self) -> Result<Session, ApiError> {
         let destination = SocksAddr::try_from((self.host, self.port.unwrap_or(443)))
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         Ok(Session {
             network: self.network,
             destination,
@@ -35,6 +36,18 @@ impl TargetQuery {
 pub struct DelayRequest {
     pub url: String,
     pub timeout: u16,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum GroupTestError {
+    #[error("proxy is not a group")]
+    NotAGroup,
+    #[error("missing latency result for active proxy")]
+    NoActiveResult,
+    #[error("no proxies in group")]
+    Empty,
+    #[error("no result")]
+    NoResult,
 }
 
 fn resolve_latency_test_url<'a>(
@@ -58,7 +71,7 @@ pub async fn group_url_test(
     timeout: Duration,
 ) -> std::io::Result<(Duration, Duration)> {
     let group = proxy.try_as_group_handler().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "proxy is not a group")
+        io::Error::new(io::ErrorKind::InvalidInput, GroupTestError::NotAGroup)
     })?;
     let members = group.get_proxies().await;
     let active_proxy = group.get_active_proxy().await;
@@ -88,22 +101,15 @@ pub async fn group_url_test(
     // if found active proxy, return the latency of the active proxy, otherwise
     // return the latency of the first proxy (which is the latency of the
     // group).
-    let result = if let Some(idx) = active_idx {
+    let mut results = results.into_iter();
+    let first = results.next();
+    if let Some(idx) = active_idx {
         results
-            .get(idx + 1)
-            .or_else(|| results.first())
-            .ok_or_else(|| {
-                io::Error::other("missing latency result for active proxy")
-            })?
+            .nth(idx)
+            .or(first)
+            .ok_or_else(|| io::Error::other(GroupTestError::NoActiveResult))?
     } else {
-        results
-            .first()
-            .ok_or_else(|| io::Error::other("no proxies in group"))?
-    };
-
-    match result {
-        Ok(latency) => Ok(*latency),
-        Err(err) => Err(io::Error::other(err.to_string())),
+        first.ok_or_else(|| io::Error::other(GroupTestError::Empty))?
     }
 }
 
@@ -151,7 +157,7 @@ mod tests {
         for (input, network, destination) in cases {
             let session = from_value::<TargetQuery>(input)?
                 .session()
-                .map_err(|(_, err)| anyhow::anyhow!(err))?;
+                .map_err(|err| anyhow::anyhow!(err.message))?;
             assert_eq!(session.network, network);
             assert_eq!(session.destination, destination);
         }
@@ -169,7 +175,7 @@ mod tests {
         };
         assert!(target(255).session().is_ok());
         assert_eq!(
-            target(256).session().err().map(|(status, _)| status),
+            target(256).session().err().map(|err| err.status),
             Some(StatusCode::BAD_REQUEST)
         );
         assert!(

@@ -1,5 +1,6 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver,
+    common::errors::ProxyError,
     proxy::{
         datagram::{PacketIo, UdpPacket, check_sent},
         utils::ToCanonical,
@@ -98,33 +99,22 @@ impl DirectUdpIo {
             let started = Instant::now();
             let result = async {
                 let ip = if is_ipv6 {
-                    resolver
-                        .resolve(&domain, false)
-                        .await
-                        .map_err(|_| io::Error::other("resolve domain failed"))?
+                    resolver.resolve(&domain, false).await?
                 } else {
                     resolver
                         .resolve_v4(&domain, false)
-                        .await
-                        .map_err(|_| io::Error::other("resolve domain failed"))?
+                        .await?
+                        .first()
+                        .copied()
                         .map(IpAddr::V4)
                 };
                 match ip {
                     Some(ip) => Ok(SocketAddr::from((ip, port))),
-                    None => Err(io::Error::other(format!(
-                        "resolve domain failed: {domain}"
-                    ))),
+                    None => Err(ProxyError::Resolve(domain.clone()).into()),
                 }
             }
             .await;
-            diagnostics.record(
-                ConnectStageName::DestinationDns,
-                started,
-                &result
-                    .as_ref()
-                    .map(|_| ())
-                    .map_err(|err| io::Error::other(err.to_string())),
-            );
+            diagnostics.record(ConnectStageName::DestinationDns, started, &result);
             result
         })
     }
@@ -159,11 +149,7 @@ impl PacketIo for DirectUdpIo {
         if let DirectOutgoing::Resolving { pkt, task } = out {
             let dst = match ready!(Pin::new(task).poll(cx)) {
                 Ok(res) => res?,
-                Err(e) => {
-                    return Poll::Ready(Err(io::Error::other(format!(
-                        "DNS task panicked: {e}"
-                    ))));
-                }
+                Err(e) => return Poll::Ready(Err(io::Error::other(e))),
             };
             if let SocksAddr::Domain(domain, _) = &pkt.dst_addr {
                 let now = Instant::now();
@@ -253,7 +239,7 @@ mod tests {
         let mut resolver = MockClashResolver::new();
         resolver
             .expect_resolve_v4()
-            .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
+            .returning(|_, _| Ok(vec![Ipv4Addr::LOCALHOST]));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)))
     }
@@ -334,7 +320,7 @@ mod tests {
         resolver
             .expect_resolve_v4()
             .times(1)
-            .returning(|_, _| Ok(Some(Ipv4Addr::LOCALHOST)));
+            .returning(|_, _| Ok(vec![Ipv4Addr::LOCALHOST]));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut datagram =
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
@@ -365,7 +351,7 @@ mod tests {
         let mut resolver = MockClashResolver::new();
         resolver
             .expect_resolve_v4()
-            .returning(|_, _| Err(anyhow::anyhow!("NXDOMAIN")));
+            .returning(|_, _| Err(crate::app::dns::DnsError::NoNameserver));
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut datagram =
             PacketDatagram::new(DirectUdpIo::new(udp, Arc::new(resolver)));
@@ -413,9 +399,9 @@ mod tests {
         resolver.expect_resolve_v4().returning(move |_, _| {
             call_count += 1;
             if call_count == 1 {
-                Err(anyhow::anyhow!("simulated DNS failure"))
+                Err(crate::app::dns::DnsError::NoNameserver)
             } else {
-                Ok(Some(Ipv4Addr::LOCALHOST))
+                Ok(vec![Ipv4Addr::LOCALHOST])
             }
         });
         let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();

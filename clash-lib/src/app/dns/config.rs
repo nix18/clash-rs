@@ -287,6 +287,15 @@ impl Config {
                 v => v,
             };
 
+            // The DoH client takes one name for TLS and for the URL, and only
+            // the latter has brackets.
+            if url.scheme() == "https" && matches!(host, url::Host::Ipv6(_)) {
+                warn!(
+                    "DoH to {host} will fail: use the host name of the server, or \
+                     plain DNS in `default-nameserver`"
+                );
+            }
+
             let iface = Self::parse_outbound_interface(&url);
             let proxy = Self::parse_outbound_proxy(&url);
             let net: &str;
@@ -408,7 +417,7 @@ impl Config {
 
     pub fn parse_hosts(
         hosts_mapping: &HashMap<String, OneOrMany>,
-    ) -> anyhow::Result<trie::StringTrie<HostValue>> {
+    ) -> trie::StringTrie<HostValue> {
         let mut tree = trie::StringTrie::new();
         tree.insert(
             "localhost",
@@ -449,7 +458,7 @@ impl Config {
             }
         }
 
-        Ok(tree)
+        tree
     }
 }
 
@@ -737,7 +746,7 @@ impl TryFrom<&crate::config::def::Config> for Config {
             rule_sets: Default::default(),
             store_fake_ip: c.profile.store_fake_ip,
             hosts: if dc.use_hosts && !c.hosts.is_empty() {
-                Config::parse_hosts(&c.hosts).ok()
+                Some(Config::parse_hosts(&c.hosts))
             } else {
                 let mut tree = trie::StringTrie::new();
                 tree.insert(
@@ -1042,8 +1051,7 @@ mod tests {
         let hosts = Config::parse_hosts(&HashMap::from([(
             "MyHost.LAN".to_owned(),
             OneOrMany::One("192.168.1.2".to_owned()),
-        )]))
-        .unwrap();
+        )]));
         assert!(hosts.search("myhost.lan").is_some());
     }
 
@@ -1055,8 +1063,7 @@ mod tests {
                 OneOrMany::One("192.168.1.2".to_owned()),
             ),
             ("bad.lan".to_owned(), OneOrMany::One("not-an-ip".to_owned())),
-        ]))
-        .unwrap();
+        ]));
         assert!(hosts.search("good.lan").is_some());
         assert!(hosts.search("localhost").is_some());
         assert!(hosts.search("bad.lan").is_none());

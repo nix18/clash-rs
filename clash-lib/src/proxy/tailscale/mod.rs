@@ -1,7 +1,6 @@
 mod datagram;
 
 use std::{
-    collections::HashMap,
     fmt::Debug,
     io,
     net::IpAddr,
@@ -13,20 +12,18 @@ use std::{
 };
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use tailscale::config::{BadFormatBehavior, load_key_file};
 use tokio::sync::OnceCell;
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::map_io_error,
-    proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::{Session, SocksAddr},
+    proxy::{Connected, ConnectedDatagram, ConnectedStream, ProxyError},
+    session::{ProxyName, Session, SocksAddr},
 };
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse,
+    PlainProxyAPIResponse, ProxyInfo,
 };
 
 const TAILSCALE_CLIENT_NAME: &str = "clash-rs";
@@ -85,7 +82,7 @@ fn is_tailnet_name(name: &str) -> bool {
 
 #[derive(Clone)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub state_dir: Option<String>,
     pub auth_key: Option<String>,
     pub hostname: Option<String>,
@@ -183,9 +180,7 @@ impl Handler {
             load_key_file(state_file, BadFormatBehavior::Error)
                 .await
                 .map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to initialize tailscale key state: {e}"
-                    ))
+                    ts_error("failed to initialize tailscale key state", e)
                 })?
         } else {
             // ephemeral: false but no state_dir — identity is in-memory only
@@ -216,7 +211,7 @@ impl Handler {
 
         if let Some(control_url) = self.opts.control_url.as_ref() {
             config.control_server_url = control_url.parse().map_err(|e| {
-                io::Error::other(format!("invalid tailscale control-url: {e}"))
+                ProxyError::InvalidUrl(format!("tailscale control-url: {e}"))
             })?;
         }
 
@@ -233,12 +228,30 @@ impl Handler {
             ::tailscale::Device::new(&config, self.opts.auth_key.clone())
                 .await
                 .map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to initialize tailscale-rs device: {e}"
-                    ))
+                    ts_error("failed to initialize tailscale-rs device", e)
                 })?,
         ))
     }
+}
+
+/// Binds a UDP socket to the device's IPv4 or IPv6 address.
+async fn bind_udp(
+    device: &::tailscale::Device,
+    ipv6: bool,
+) -> std::io::Result<::tailscale::netstack::UdpSocket> {
+    let local_ip = if ipv6 {
+        device.ipv6_addr().await.map(IpAddr::V6)
+    } else {
+        device.ipv4_addr().await.map(IpAddr::V4)
+    }
+    .map_err(|e| ts_error("failed to fetch tailscale address", e))?;
+    let port = rand::random_range(49152u16..=u16::MAX);
+    device.udp_bind((local_ip, port).into()).await.map_err(|e| {
+        ts_error(
+            format!("failed to bind tailscale udp socket on {local_ip}"),
+            e,
+        )
+    })
 }
 
 impl Drop for Handler {
@@ -253,7 +266,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -277,23 +290,25 @@ impl OutboundHandler for Handler {
                 Some(ip) => ip,
                 None => resolver
                     .resolve(host, false)
-                    .await
-                    .map_err(map_io_error)?
-                    .ok_or_else(|| io::Error::other("no dns result"))?,
+                    .await?
+                    .ok_or(ProxyError::TargetResolution)?,
             },
         };
         let s = device
             .tcp_connect((remote_ip, sess.destination.port()).into())
             .await
             .map_err(|e| {
-                io::Error::other(format!(
-                    "failed to connect over tailscale-rs to {}:{}: {e}",
-                    remote_ip,
-                    sess.destination.port()
-                ))
+                ts_error(
+                    format!(
+                        "failed to connect over tailscale-rs to {}:{}",
+                        remote_ip,
+                        sess.destination.port()
+                    ),
+                    e,
+                )
             })?;
 
-        Ok(Connected::new(Box::new(s), self.name()))
+        Ok(Connected::new(Box::new(s), self))
     }
 
     async fn connect_datagram(
@@ -302,47 +317,16 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
         let device = self.get_device().await?;
-        let local_ip: IpAddr = match &sess.destination {
-            // Strict: IP literal family must match — fail fast rather than
-            // binding wrong family
-            SocksAddr::Ip(addr) if addr.is_ipv6() => {
-                device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to fetch tailscale ipv6 address for ipv6 \
-                         destination: {e}"
-                    ))
-                })?
-            }
-            SocksAddr::Ip(_) => {
-                device.ipv4_addr().await.map(IpAddr::V4).map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to fetch tailscale ipv4 address for ipv4 \
-                         destination: {e}"
-                    ))
-                })?
-            }
-            // Domain destination: v4-first with v6 fallback is appropriate
-            SocksAddr::Domain(..) => match device.ipv4_addr().await {
-                Ok(ip) => IpAddr::V4(ip),
-                Err(_) => device.ipv6_addr().await.map(IpAddr::V6).map_err(|e| {
-                    io::Error::other(format!(
-                        "failed to fetch tailscale address: {e}"
-                    ))
-                })?,
+        let udp = match &sess.destination {
+            SocksAddr::Ip(addr) => bind_udp(&device, addr.is_ipv6()).await?,
+            SocksAddr::Domain(..) => match bind_udp(&device, false).await {
+                Ok(udp) => udp,
+                Err(_) => bind_udp(&device, true).await?,
             },
         };
-        let port = rand::random_range(49152u16..=u16::MAX);
-        let udp = device
-            .udp_bind((local_ip, port).into())
-            .await
-            .map_err(|e| {
-                io::Error::other(format!(
-                    "failed to bind tailscale udp socket on {local_ip}: {e}"
-                ))
-            })?;
 
         let d = datagram::new_datagram(udp, device, resolver);
-        Ok(Connected::new(Box::new(d), self.name()))
+        Ok(Connected::new(Box::new(d), self))
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -354,37 +338,25 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        if let Some(state_dir) = &self.opts.state_dir {
-            m.insert("state-dir".to_owned(), Box::new(state_dir.clone()) as _);
-        }
-        if let Some(hostname) = &self.opts.hostname {
-            m.insert("hostname".to_owned(), Box::new(hostname.clone()) as _);
-        }
-        if let Some(control_url) = &self.opts.control_url {
-            m.insert("control-url".to_owned(), Box::new(control_url.clone()) as _);
-        }
-        m.insert(
-            "client-name".to_owned(),
-            Box::new(
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            state_dir: self.opts.state_dir.clone(),
+            hostname: self.opts.hostname.clone(),
+            control_url: self.opts.control_url.clone(),
+            client_name: Some(
                 self.opts
                     .client_name
                     .as_deref()
                     .unwrap_or(TAILSCALE_CLIENT_NAME)
                     .to_owned(),
-            ) as _,
-        );
-        m.insert("ephemeral".to_owned(), Box::new(self.opts.ephemeral) as _);
-        m.insert(
-            "auth-key-set".to_owned(),
-            Box::new(self.opts.auth_key.is_some()) as _,
-        );
-        // Cached runtime state: reading it never waits on the tailnet.
-        m.insert("status".to_owned(), Box::new(self.status()) as _);
-        m
+            ),
+            ephemeral: Some(self.opts.ephemeral),
+            auth_key_set: Some(self.opts.auth_key.is_some()),
+            // Cached runtime state: reading it never waits on the tailnet.
+            status: Some(self.status()),
+            ..Default::default()
+        }
     }
 }
 
@@ -532,7 +504,7 @@ async fn probe(
             if previous.map(|p| &p["state"])
                 != Some(&serde_json::json!("needs-login"))
             {
-                tracing::info!("tailscale: node needs login, visit {url}");
+                tracing::info!(auth_url = %url, "tailscale: node needs login");
             }
             serde_json::json!({ "state": "needs-login" })
         }
@@ -543,7 +515,10 @@ async fn probe(
         // Control-server errors can carry the login URL, so they are not
         // returned; the refresh logs once that the control server failed.
         Err(e) => {
-            tracing::debug!("tailscale status: control server error: {e}");
+            tracing::debug!(
+                "tailscale status: control server error: {}",
+                redact_urls(&e.to_string())
+            );
             serde_json::json!({ "state": "error", "error": "control server error" })
         }
     }
@@ -583,10 +558,56 @@ fn node_status(
 
 impl crate::proxy::ProxyStream for ::tailscale::netstack::TcpStream {}
 
+/// A tailscale-rs error with what was being done.
+#[derive(Debug, thiserror::Error)]
+#[error("{what}: {source}")]
+struct TailscaleError {
+    what: String,
+    source: ::tailscale::Error,
+}
+
+fn ts_error(what: impl Into<String>, source: ::tailscale::Error) -> io::Error {
+    use ::tailscale::Error as E;
+    let kind = match source {
+        E::AuthKeyRejected => {
+            return ProxyError::AuthenticationFailed(
+                "tailscale auth key rejected".into(),
+            )
+            .into();
+        }
+        E::Timeout => io::ErrorKind::TimedOut,
+        E::ConnectionReset => io::ErrorKind::ConnectionReset,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(
+        kind,
+        TailscaleError {
+            what: what.into(),
+            source,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Handler, HandlerOptions};
-    use crate::proxy::{OutboundHandler, PlainProxyAPIResponse};
+    use super::{Handler, HandlerOptions, ts_error};
+    use crate::{
+        common::errors::FailureReason,
+        proxy::{OutboundHandler, PlainProxyAPIResponse},
+    };
+
+    #[test]
+    fn tailscale_failures_keep_their_reason() {
+        use ::tailscale::Error as E;
+        let cases = [
+            (E::AuthKeyRejected, FailureReason::AuthenticationFailed),
+            (E::Timeout, FailureReason::Timeout),
+            (E::KeyFileRead, FailureReason::Other),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(FailureReason::of(&ts_error("dial", err)), expected);
+        }
+    }
 
     #[cfg(target_os = "linux")]
     use std::net::SocketAddr;
@@ -632,7 +653,7 @@ mod tests {
 
     fn handler() -> Handler {
         Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: None,
             hostname: None,
@@ -649,10 +670,10 @@ mod tests {
         assert_eq!(h.status(), serde_json::json!({ "state": "idle" }));
         assert!(h.device.get().is_none());
 
-        let map = h.as_map().await;
-        let status =
-            serde_json::to_value(map.get("status").unwrap().as_ref()).unwrap();
-        assert_eq!(status["state"], "idle");
+        assert_eq!(
+            h.info().status,
+            Some(serde_json::json!({ "state": "idle" }))
+        );
     }
 
     #[tokio::test]
@@ -740,7 +761,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_support_udp_is_enabled() {
         let h = Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: None,
             hostname: None,
@@ -754,7 +775,7 @@ mod tests {
     #[tokio::test]
     async fn tailscale_api_response_redacts_auth_key() {
         let h = Handler::new(HandlerOptions {
-            name: "ts".to_owned(),
+            name: "ts".into(),
             state_dir: None,
             auth_key: Some("tskey-auth-xxxx".to_owned()),
             hostname: None,
@@ -762,14 +783,14 @@ mod tests {
             client_name: None,
             ephemeral: false,
         });
-        let map = h.as_map().await;
-        assert!(
-            map.contains_key("auth-key-set"),
-            "auth-key-set should be present"
-        );
-        assert!(
-            !map.contains_key("auth-key"),
-            "raw auth-key must not be present"
+        assert_eq!(
+            serde_json::to_value(h.info()).unwrap(),
+            serde_json::json!({
+                "client-name": super::TAILSCALE_CLIENT_NAME,
+                "ephemeral": false,
+                "auth-key-set": true,
+                "status": { "state": "idle" },
+            })
         );
     }
 
@@ -801,7 +822,7 @@ mod tests {
         let udp_addr: SocketAddr = "10.1.0.5:53".parse().unwrap();
 
         let h = Handler::new(HandlerOptions {
-            name: "ts-live-auth".to_owned(),
+            name: "ts-live-auth".into(),
             state_dir: None,
             auth_key: Some(auth_key),
             hostname: None,
@@ -865,47 +886,61 @@ mod tests {
 
         // UDP via the tailscale datagram: exercise connect_datagram and the
         // Sink/Stream wrappers by sending a real DNS query to the homelab.
-        let resolver =
-            std::sync::Arc::new(crate::proxy::utils::test_utils::noop::NoopResolver);
-        let sess = crate::session::Session {
-            destination: SocksAddr::Ip(udp_addr),
-            ..Default::default()
-        };
-        let mut dgram = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            h.connect_datagram(&sess, resolver),
-        )
-        .await
-        .expect("timed out creating tailscale datagram outbound")
-        .expect("connect_datagram over tailscale failed")
-        .io;
+        // The second session is bound to IPv6 and has to bind IPv4 for the
+        // query.
+        let ipv6 = device
+            .ipv6_addr()
+            .await
+            .expect("tailscale device failed to acquire IPv6 address");
+        for opened_for in [udp_addr, SocketAddr::from((ipv6, 53))] {
+            let resolver = std::sync::Arc::new(
+                crate::proxy::utils::test_utils::noop::NoopResolver,
+            );
+            let sess = crate::session::Session {
+                destination: SocksAddr::Ip(opened_for),
+                ..Default::default()
+            };
+            let mut dgram = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                h.connect_datagram(&sess, resolver),
+            )
+            .await
+            .expect("timed out creating tailscale datagram outbound")
+            .expect("connect_datagram over tailscale failed")
+            .io;
 
-        let query = build_dns_query("login.tailscale.com", DNS_TEST_TXID);
-        let pkt = UdpPacket {
-            data: query,
-            src_addr: SocksAddr::Ip(std::net::SocketAddr::new(addr.into(), 0)),
-            dst_addr: SocksAddr::Ip(udp_addr),
-            inbound_user: None,
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(10), dgram.send(pkt))
+            let query = build_dns_query("login.tailscale.com", DNS_TEST_TXID);
+            let pkt = UdpPacket {
+                data: query,
+                src_addr: SocksAddr::Ip(std::net::SocketAddr::new(addr.into(), 0)),
+                dst_addr: SocksAddr::Ip(udp_addr),
+                inbound_user: None,
+            };
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                dgram.send(pkt),
+            )
             .await
             .expect("timed out sending datagram over tailscale")
             .expect("datagram send over tailscale failed");
 
-        let resp =
-            tokio::time::timeout(std::time::Duration::from_secs(20), dgram.next())
-                .await
-                .expect("timed out receiving datagram over tailscale")
-                .expect("datagram stream ended without a response");
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                dgram.next(),
+            )
+            .await
+            .expect("timed out receiving datagram over tailscale")
+            .expect("datagram stream ended without a response");
 
-        assert!(
-            resp.data.len() >= 2,
-            "expected non-empty datagram response over tailscale"
-        );
-        let resp_txid = u16::from_be_bytes([resp.data[0], resp.data[1]]);
-        assert_eq!(
-            resp_txid, DNS_TEST_TXID,
-            "unexpected DNS transaction id in datagram response"
-        );
+            assert!(
+                resp.data.len() >= 2,
+                "expected non-empty datagram response over tailscale"
+            );
+            let resp_txid = u16::from_be_bytes([resp.data[0], resp.data[1]]);
+            assert_eq!(
+                resp_txid, DNS_TEST_TXID,
+                "unexpected DNS transaction id in datagram response"
+            );
+        }
     }
 }

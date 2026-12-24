@@ -15,12 +15,12 @@ use tokio_tungstenite::{
     client_async_with_config, tungstenite::protocol::WebSocketConfig,
 };
 
-use crate::{
-    common::errors::{map_io_error, new_io_error},
-    proxy::AnyStream,
+use crate::proxy::{
+    AnyStream,
+    transport::{handshake_deadline, http_status_error},
 };
 
-use super::websocket::WebsocketConn;
+use super::websocket::{WebsocketConn, ws_io_error};
 
 type HandshakeFuture =
     Pin<Box<dyn Future<Output = io::Result<AnyStream>> + Send + Sync>>;
@@ -178,17 +178,18 @@ impl WebsocketEarlyDataConn {
         ) -> io::Result<AnyStream> {
             let (stream, resp) = client_async_with_config(req, stream, config)
                 .await
-                .map_err(map_io_error)?;
+                .map_err(ws_io_error)?;
             if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
-                return Err(new_io_error(
-                    "msg: websocket early data handshake failed",
+                return Err(http_status_error(
+                    "websocket early data handshake failed",
+                    resp.status(),
                 ));
             }
             let rv = Box::new(WebsocketConn::from_websocket(stream));
             Ok(rv)
         }
 
-        Box::pin(run(stream, req, config))
+        Box::pin(handshake_deadline(run(stream, req, config)))
     }
 
     /// `Idle` → `Connecting`: put the first `early_data_len` bytes of `buf`
@@ -211,9 +212,7 @@ impl WebsocketEarlyDataConn {
         if sent > 0 {
             let name =
                 HeaderName::from_bytes(self.early_data_header_name.as_bytes())
-                    .map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
-                    })?;
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
             let value = HeaderValue::from_str(&URL_SAFE_NO_PAD.encode(&buf[..sent]))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             req.headers_mut().insert(name, value);
@@ -659,6 +658,15 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
         let err = c.flush().await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_fails_the_deferred_handshake() -> io::Result<()> {
+        let (mut c, _server) = conn(16);
+        c.write_all(b"req").await?;
+        let flush = tokio::time::timeout(Duration::from_secs(60), c.flush()).await?;
+        assert_eq!(flush.map_err(|e| e.kind()), Err(io::ErrorKind::TimedOut));
+        Ok(())
     }
 
     /// With early data disabled the request is sent unchanged, so a server

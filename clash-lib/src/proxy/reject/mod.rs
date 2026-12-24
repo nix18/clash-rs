@@ -1,18 +1,18 @@
 use crate::{
     app::dns::ThreadSafeDNSResolver,
+    common::errors::ProxyError,
     proxy::{ConnectedDatagram, ConnectedStream, OutboundHandler},
-    session::Session,
+    session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use serde::Serialize;
-use std::{collections::HashMap, io};
+use std::io;
 
 use super::{ConnectorType, DialWithConnector, OutboundType, PlainProxyAPIResponse};
 
 #[derive(Serialize)]
 pub struct Handler {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 impl std::fmt::Debug for Handler {
@@ -22,10 +22,8 @@ impl std::fmt::Debug for Handler {
 }
 
 impl Handler {
-    pub fn new(name: &str) -> Self {
-        Self {
-            name: name.to_owned(),
-        }
+    pub fn new(name: impl Into<ProxyName>) -> Self {
+        Self { name: name.into() }
     }
 }
 
@@ -33,7 +31,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 
@@ -50,7 +48,7 @@ impl OutboundHandler for Handler {
         #[allow(unused_variables)] sess: &Session,
         #[allow(unused_variables)] _resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
-        Err(io::Error::other("REJECT"))
+        Err(ProxyError::Rejected.into())
     }
 
     async fn connect_datagram(
@@ -58,7 +56,7 @@ impl OutboundHandler for Handler {
         #[allow(unused_variables)] sess: &Session,
         #[allow(unused_variables)] _resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
-        Err(io::Error::other("REJECT"))
+        Err(ProxyError::Rejected.into())
     }
 
     async fn support_connector(&self) -> ConnectorType {
@@ -70,9 +68,4 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
-impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        HashMap::new()
-    }
-}
+impl PlainProxyAPIResponse for Handler {}

@@ -81,7 +81,8 @@ impl RuntimeComponents {
             self.stop_on_failed_activation(activation).await?;
         }
         self.apply_runtime_settings().await;
-        self.start_listeners();
+        // Each failure is logged. The other listeners work without it.
+        self.start_listeners().await;
         Ok(())
     }
 
@@ -97,13 +98,23 @@ impl RuntimeComponents {
 
     /// Returns `false` when no GeoData source is configured, so nothing was
     /// updated.
-    pub(crate) async fn update_geo(&self) -> anyhow::Result<bool> {
+    pub(crate) async fn update_geo(
+        &self,
+    ) -> std::result::Result<bool, crate::app::geo_update::GeoUpdateError> {
         if !self.geo_databases.is_configured() {
             return Ok(false);
         }
         self.geo_databases.update(&self.geo_client).await?;
         self.dns_resolver.clear_cache().await;
         Ok(true)
+    }
+
+    pub(crate) async fn replace_listeners(&self, previous: &Self) -> Vec<String> {
+        // Stop accepting under the old policy before publishing the shared
+        // interface.
+        previous.stop_listeners().await;
+        self.apply_runtime_settings().await;
+        self.start_listeners().await
     }
 
     pub(crate) async fn apply_runtime_settings(&self) {
@@ -125,37 +136,39 @@ impl RuntimeComponents {
                 .anytls_relay_buffer_size
                 .unwrap_or(anytls::DEFAULT_RELAY_BUFFER_SIZE),
         );
-        // Hold the handle while publishing, so a network watcher replacing the
-        // interface meanwhile publishes after this, not before.
-        let interface = self.default_interface.read().await;
-        *self.dispatcher.default_interface().write().await = interface.clone();
+        #[cfg(feature = "tun")]
+        self.tun_runner.activate_bindings().await;
+        #[cfg(not(feature = "tun"))]
+        {
+            let interface = self.default_interface.read().await;
+            *self.dispatcher.default_interface().write().await = interface.clone();
+        }
     }
 
-    pub(crate) fn start_listeners(&self) {
+    /// Starts everything that listens, once. Returns what could not be bound.
+    pub(crate) async fn start_listeners(&self) -> Vec<String> {
         let pending = {
             let Ok(mut state) = self.activation.lock() else {
-                return;
+                return Vec::new();
             };
             if !matches!(*state, Activation::Starting { .. }) {
-                return;
+                return Vec::new();
             }
-            self.dns_listener.run_async();
-            self.inbound_manager.run_async();
             std::mem::replace(&mut *state, Activation::Ready)
         };
+        let mut failures = self.dns_listener.start().await;
+        // Listeners in the config come before the ones of providers.
+        failures.extend(self.inbound_manager.start().await);
         if let Activation::Starting { cwd, providers } = pending {
             let manager = self.inbound_manager.clone();
             let resolver = self.dns_resolver.clone();
             tokio::spawn(async move {
-                // Listeners in the config come first: wait until they are up.
-                if let Err(e) = manager.restart().await {
-                    warn!("{e}");
-                }
                 manager
                     .load_inbound_providers(cwd, providers, resolver)
                     .await;
             });
         }
+        failures
     }
 
     pub(crate) async fn stop_listeners(&self) {
@@ -163,9 +176,9 @@ impl RuntimeComponents {
             *state = Activation::Stopped;
         }
         self.dns_listener.shutdown();
-        let _ = self.dns_listener.join().await;
+        self.dns_listener.join().await;
         self.inbound_manager.shutdown();
-        let _ = self.inbound_manager.join().await;
+        self.inbound_manager.join().await;
         // Health checks, provider refreshes and group persistence of a
         // replaced configuration would otherwise keep running.
         self.outbound_manager.stop();
@@ -261,10 +274,7 @@ pub(crate) async fn create_components(
         },
     );
 
-    let system_resolver = Arc::new(
-        SystemResolver::new(config.dns.ipv6)
-            .map_err(|x| Error::DNSError(x.to_string()))?,
-    );
+    let system_resolver = Arc::new(SystemResolver::new(config.dns.ipv6)?);
 
     #[cfg(feature = "plugin")]
     let plugins = proxy::plugin::load(&config.plugins, &cwd).await?;
@@ -306,8 +316,7 @@ pub(crate) async fn create_components(
         system_resolver.clone(),
         Some(outbound_registry.clone()),
         None,
-    )
-    .map_err(|x| Error::DNSError(x.to_string()))?;
+    )?;
 
     // Download the dashboard if both `external-ui` and `external-ui-url` are
     // configured and the directory is absent or empty. This is done here so
@@ -512,6 +521,7 @@ pub(crate) async fn create_components(
         selection,
         dispatcher.clone(),
         dns_resolver.clone(),
+        active.is_none(),
     );
 
     debug!("initializing dns listener");

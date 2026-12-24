@@ -5,7 +5,10 @@ use http::uri::{Authority, InvalidUri};
 
 use crate::{
     Error,
-    config::proxy::{CommonConfigOptions, GrpcOpt, H2Opt, WsOpt, XhttpOpt},
+    config::{
+        proxy::{CommonConfigOptions, GrpcOpt, H2Opt, WsOpt, XhttpOpt},
+        utils::warn,
+    },
     proxy::transport::{
         self, GrpcClient, H2Client, TLSOptions, TransportLayer, WsClient,
         XhttpClient,
@@ -171,9 +174,9 @@ impl TryFrom<(&H2Opt, &CommonConfigOptions)> for H2Client {
         let (x, common) = pair;
         let host = x
             .host
-            .as_ref()
-            .map(|x| x.to_owned())
-            .unwrap_or(vec![common.server.to_owned()]);
+            .clone()
+            .filter(|hosts| !hosts.is_empty())
+            .unwrap_or_else(|| vec![common.server.clone()]);
         let path = x.path.as_ref().map(|x| x.to_owned()).unwrap_or_default();
 
         Ok(H2Client::new(
@@ -216,14 +219,19 @@ impl TryFrom<(&XhttpOpt, &CommonConfigOptions)> for XhttpClient {
         } else {
             normalized
         };
-        let mode = x.mode.clone().unwrap_or_else(|| "auto".to_owned());
+        if let Some(mode) = x.mode.as_deref()
+            && !matches!(mode, "" | "auto" | "stream-one")
+        {
+            warn(&format!(
+                "xhttp mode `{mode}` is not supported, using stream-one"
+            ));
+        }
         let headers = x.headers.clone().unwrap_or_default();
         let x_padding_bytes = x.x_padding_bytes.clone();
 
         Ok(transport::XhttpClient::new(
             host,
             path.try_into()?,
-            mode,
             headers,
             x_padding_bytes,
         ))
@@ -289,6 +297,26 @@ mod tests {
             };
             assert_eq!(network.tls_options(&common).sni, expected);
         }
+    }
+
+    #[test]
+    fn an_empty_h2_host_list_falls_back_to_the_server() -> anyhow::Result<()> {
+        let common = CommonConfigOptions {
+            server: "server".into(),
+            ..Default::default()
+        };
+        for (host, expected) in [
+            (None, "server"),
+            (Some(vec![]), "server"),
+            (Some(vec!["h2".to_owned()]), "h2"),
+        ] {
+            let opt = H2Opt {
+                host,
+                path: Some("/".into()),
+            };
+            assert_eq!(H2Client::try_from((&opt, &common))?.hosts, [expected]);
+        }
+        Ok(())
     }
 
     #[tokio::test]

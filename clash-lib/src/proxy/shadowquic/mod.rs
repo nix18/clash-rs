@@ -1,6 +1,5 @@
-use erased_serde::Serialize as ErasedSerialize;
 use std::{
-    collections::HashMap, fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc,
+    fmt::Debug, io, net::SocketAddr, str::FromStr, sync::Arc, time::Duration,
 };
 
 use async_trait::async_trait;
@@ -10,15 +9,17 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::OutboundInterface,
     },
-    common::errors::new_io_error,
+    common::io::Guarded,
     proxy::{
-        Connected, ConnectedDatagram, ConnectedStream,
+        Connected, ConnectedDatagram, ConnectedStream, ProxyError,
         datagram::{ChannelDatagram, UdpPacket},
+        transport::handshake_deadline,
         utils::{DialCache, must_bind_socket_on_interface},
     },
-    session::{Session, SocksAddr},
+    session::{ProxyName, Session, SocksAddr},
 };
 use bytes::Bytes;
+use futures::TryFutureExt;
 use shadowquic::{
     config,
     dns::ResolverManager,
@@ -30,7 +31,7 @@ use shadowquic::{
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse,
+    PlainProxyAPIResponse, ProxyInfo,
 };
 // This is ugly, it may be exposed better by shadowquic in the future
 type SQConn = shadowquic::squic::SQConn<<EndClient as QuicClient>::C>;
@@ -76,10 +77,28 @@ struct CachedConnection {
     connection: SQConn,
 }
 
+/// How long a replaced connection gets to deliver the end of its last streams.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Drop for CachedConnection {
+    /// Its background task would hold it open, for good with keep-alive.
+    fn drop(&mut self) {
+        let connection = self.connection.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                tokio::time::sleep(DRAIN_TIMEOUT).await;
+                connection.close(0u32.into(), b"unused");
+            });
+        } else {
+            connection.close(0u32.into(), b"unused");
+        }
+    }
+}
+
 pub struct Handler {
-    name: String,
+    name: ProxyName,
     opts: HandlerOptions,
-    conn: DialCache<Arc<CachedConnection>, (io::ErrorKind, String)>,
+    conn: DialCache<Arc<CachedConnection>, Arc<io::Error>>,
 }
 impl Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,7 +106,7 @@ impl Debug for Handler {
     }
 }
 impl Handler {
-    pub fn new(name: String, opts: HandlerOptions) -> Self {
+    pub fn new(name: ProxyName, opts: HandlerOptions) -> Self {
         Self {
             name,
             opts,
@@ -103,18 +122,20 @@ impl Handler {
         let addr = &self.opts.addr;
         let sock_addr = SocksAddr::from_str(&format!("{addr}:443"))
             .or_else(|_| SocksAddr::from_str(addr))
-            .map_err(new_io_error)?;
+            .map_err(|_| {
+                ProxyError::InvalidConfig(format!(
+                    "invalid shadowquic server address: {addr}"
+                ))
+            })?;
         tracing::info!("resolving host:{:?}", sock_addr);
         match sock_addr {
             SocksAddr::Domain(host, port) => {
                 match proxy_server_resolver(&resolver).resolve(&host, false).await {
                     Ok(Some(ip)) => Ok(SocketAddr::new(ip, port)),
                     result => last_peer.ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::AddrNotAvailable,
-                            result.err().unwrap_or_else(|| {
-                                anyhow::anyhow!("no address for {host}")
-                            }),
+                        result.err().map_or_else(
+                            || ProxyError::Resolve(host.clone()).into(),
+                            Into::into,
                         )
                     }),
                 }
@@ -156,10 +177,9 @@ impl Handler {
         &self,
         sess: &Session,
         resolver: ThreadSafeDNSResolver,
-    ) -> io::Result<SQConn> {
+    ) -> io::Result<Arc<CachedConnection>> {
         let iface = sess.iface.as_ref();
-        let cached = self
-            .conn
+        self.conn
             .get_or_dial(
                 iface,
                 |c| c.connection.close_reason().is_none(),
@@ -173,14 +193,11 @@ impl Handler {
                     let peer = self
                         .resolve_peer(resolver, last_peer)
                         .await
-                        .map_err(|e| (e.kind(), e.to_string()))?;
+                        .map_err(Arc::new)?;
                     let endpoint = self.prepare_endpoint(sess, peer);
-                    let connection = endpoint.get_conn().await.map_err(|e| {
-                        (
-                            io::ErrorKind::Other,
-                            format!("can't open shadowquic connection due to:{e}"),
-                        )
-                    })?;
+                    let dial = endpoint.get_conn().map_err(sq_error);
+                    let connection =
+                        handshake_deadline(dial).await.map_err(Arc::new)?;
                     Ok(Arc::new(CachedConnection {
                         _endpoint: endpoint,
                         peer,
@@ -189,8 +206,24 @@ impl Handler {
                 },
             )
             .await
-            .map_err(|(kind, msg)| io::Error::new(kind, msg))?;
-        Ok(cached.connection.clone())
+            .map_err(|e| io::Error::new(e.kind(), e))
+    }
+}
+
+/// Keeps ShadowQUIC's error, or turns the kinds callers tell apart into
+/// their `ProxyError`.
+fn sq_error(err: shadowquic::error::SError) -> io::Error {
+    use shadowquic::error::SError;
+    match err {
+        SError::Io(err) => err,
+        SError::RustlsError(msg) => ProxyError::Tls(msg).into(),
+        SError::SunnyAuthError(msg) => ProxyError::AuthenticationFailed(msg).into(),
+        SError::DomainResolveFailed(host) => ProxyError::Resolve(host).into(),
+        SError::InvalidConfig(msg) => ProxyError::InvalidConfig(msg).into(),
+        err @ (SError::ProtocolViolation | SError::ProtocolUnimpl) => {
+            ProxyError::Protocol(err.to_string()).into()
+        }
+        err => io::Error::other(err),
     }
 }
 
@@ -199,7 +232,7 @@ impl DialWithConnector for Handler {}
 #[async_trait]
 impl OutboundHandler for Handler {
     /// The name of the outbound handler
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 
@@ -225,15 +258,13 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
         let conn = self.prepare_conn(sess, resolver).await?;
-        let conn = shadowquic::squic::outbound::connect_tcp(
-            &conn,
+        let stream = shadowquic::squic::outbound::connect_tcp(
+            &conn.connection,
             to_sq_socks_addr(sess.destination.clone()),
         )
         .await
-        .map_err(|x| {
-            io::Error::other(format!("can't open shadowquic stream due to:{x}"))
-        })?;
-        Ok(Connected::new(Box::new(conn), self.name()))
+        .map_err(sq_error)?;
+        Ok(Connected::new(Box::new(Guarded::new(stream, conn)), self))
     }
 
     /// connect to remote target via UDP
@@ -251,14 +282,12 @@ impl OutboundHandler for Handler {
             "[::]:0"
         };
         let socket = shadowquic::squic::outbound::associate_udp(
-            &conn,
+            &conn.connection,
             addr.parse::<SocketAddr>().unwrap().into(),
             self.opts.over_stream,
         )
         .await
-        .map_err(|x| {
-            io::Error::other(format!("can't open shadowquic stream due to:{x}"))
-        })?;
+        .map_err(sq_error)?;
         let local_addr: SocksAddr = sess.source.into();
         let datagram = ChannelDatagram::with_codec(
             socket.0,
@@ -273,8 +302,9 @@ impl OutboundHandler for Handler {
                 };
                 Some(UdpPacket::new(data.into(), src_addr, local_addr.clone()))
             },
-        );
-        Ok(Connected::new(Box::new(datagram), self.name()))
+        )
+        .with_guard(conn);
+        Ok(Connected::new(Box::new(datagram), self))
     }
 
     /// relay related
@@ -287,23 +317,15 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.addr.clone()) as _);
-        m.insert(
-            "server-name".to_owned(),
-            Box::new(self.opts.server_name.clone()) as _,
-        );
-        m.insert(
-            "username".to_owned(),
-            Box::new(self.opts.username.clone()) as _,
-        );
-        if !self.opts.alpn.is_empty() {
-            m.insert("alpn".to_owned(), Box::new(self.opts.alpn.clone()) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.addr.clone()),
+            server_name: Some(self.opts.server_name.clone()),
+            username: Some(self.opts.username.clone()),
+            alpn: self.opts.alpn.clone(),
+            ..Default::default()
         }
-        m
     }
 }
 
@@ -365,7 +387,7 @@ mod tests {
     };
     use crate::{
         proxy::utils::{
-            GLOBAL_DIRECT_CONNECTOR,
+            DirectConnector,
             test_utils::{
                 Suite,
                 docker_runner::{DockerTestRunnerBuilder, alloc_docker_port},
@@ -444,9 +466,7 @@ log-level: "trace"
         let opts = gen_options(container_ip, host_port, false)?;
 
         let handler = Arc::new(Handler::new("test-shadowquic".into(), opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
     #[tokio::test]
@@ -461,9 +481,7 @@ log-level: "trace"
         opts.over_stream = true;
 
         let handler = Arc::new(Handler::new("test-shadowquic".into(), opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 }
@@ -478,8 +496,32 @@ impl<
 #[cfg(test)]
 mod connection_tests {
     use super::*;
-    use crate::app::dns::MockClashResolver;
-    use shadowquic::{Inbound, shadowquic::inbound::ShadowQuicServer};
+    use crate::{app::dns::MockClashResolver, common::errors::FailureReason};
+    use shadowquic::{
+        Inbound, error::SError, shadowquic::inbound::ShadowQuicServer,
+    };
+
+    #[test]
+    fn shadowquic_failures_keep_their_reason() {
+        let cases = [
+            (
+                SError::SunnyAuthError("bad password".into()),
+                FailureReason::AuthenticationFailed,
+            ),
+            (
+                SError::RustlsError("bad cert".into()),
+                FailureReason::TlsFailed,
+            ),
+            (SError::ProtocolViolation, FailureReason::ProtocolError),
+            (
+                SError::Io(io::ErrorKind::TimedOut.into()),
+                FailureReason::Timeout,
+            ),
+        ];
+        for (err, expected) in cases {
+            assert_eq!(FailureReason::of(&sq_error(err)), expected);
+        }
+    }
 
     async fn loopback_server() -> (ShadowQuicServer, HandlerOptions) {
         crate::setup_default_crypto_provider();
@@ -533,7 +575,25 @@ mod connection_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(a.stable_id(), b.stable_id());
+        assert_eq!(a.connection.stable_id(), b.connection.stable_id());
+    }
+
+    #[tokio::test]
+    async fn connection_closes_after_its_last_user() -> anyhow::Result<()> {
+        let (_server, mut opts) = loopback_server().await;
+        opts.keep_alive_interval = 1000;
+        let handler = Handler::new("test".into(), opts);
+        let resolver = Arc::new(MockClashResolver::new());
+        let user = handler.prepare_conn(&Session::default(), resolver).await?;
+        let connection = user.connection.clone();
+        drop(handler);
+        let closed = connection.closed();
+        tokio::pin!(closed);
+        let wait = DRAIN_TIMEOUT + Duration::from_secs(1);
+        assert!(tokio::time::timeout(wait, &mut closed).await.is_err());
+        drop(user);
+        tokio::time::timeout(wait, closed).await?;
+        Ok(())
     }
 
     #[tokio::test]
@@ -554,20 +614,16 @@ mod connection_tests {
         opts.addr = format!("endpoint.test:{}", addr.port());
         let handler = Handler::new("test".into(), opts);
         let sess = Session::default();
-        assert_eq!(
-            handler
-                .prepare_conn(&sess, answer(None))
-                .await
-                .err()
-                .expect("missing initial DNS answer")
-                .kind(),
-            io::ErrorKind::AddrNotAvailable
-        );
+        let missing = handler.prepare_conn(&sess, answer(None)).await;
+        assert!(matches!(
+            missing.as_ref().map_err(|e| FailureReason::of(e)),
+            Err(FailureReason::DnsNoAnswer)
+        ));
         let conn = handler
             .prepare_conn(&sess, answer(Some(addr.ip())))
             .await
             .unwrap();
-        conn.close(0u32.into(), b"reconnect");
+        conn.connection.close(0u32.into(), b"reconnect");
         // An unspecified remote address fails immediately, without sending
         // traffic.
         assert!(
@@ -577,6 +633,9 @@ mod connection_tests {
                 .is_err()
         );
         let conn = handler.prepare_conn(&sess, answer(None)).await.unwrap();
-        assert_eq!(conn.remote_address().ip().to_canonical(), addr.ip());
+        assert_eq!(
+            conn.connection.remote_address().ip().to_canonical(),
+            addr.ip()
+        );
     }
 }

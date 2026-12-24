@@ -55,6 +55,7 @@ impl TryFrom<&OutboundVmess> for Handler {
                     skip_cert_verify,
                     tls_cert: s.tls_cert.clone(),
                     tls_key: s.tls_key.clone(),
+                    fingerprint: s.fingerprint.clone(),
                     ..network.tls_options(&s.common_opts)
                 })?))
             } else {
@@ -82,12 +83,29 @@ mod tests {
         Ok(())
     }
 
+    /// An ignored pin would leave the user with no check but the CA's.
+    #[test]
+    fn certificate_pins_are_read() -> Result<(), serde_yaml::Error> {
+        use crate::config::internal::proxy::{OutboundTrojan, OutboundVless};
+        let common = "name: p, server: example.com, port: 443, fingerprint: ab";
+        let vmess: OutboundVmess =
+            serde_yaml::from_str(&format!("{{{common}, uuid: u, alterId: 0}}"))?;
+        let vless: OutboundVless =
+            serde_yaml::from_str(&format!("{{{common}, uuid: u}}"))?;
+        let trojan: OutboundTrojan =
+            serde_yaml::from_str(&format!("{{{common}, password: p}}"))?;
+        for pin in [vmess.fingerprint, vless.fingerprint, trojan.fingerprint] {
+            assert_eq!(pin.as_deref(), Some("ab"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_vmess_network_xhttp() {
         crate::setup_default_crypto_provider();
         let config = OutboundVmess {
             common_opts: CommonConfigOptions {
-                name: "test-vmess-xhttp".to_string(),
+                name: "test-vmess-xhttp".into(),
                 server: "example.com".to_string(),
                 port: 443,
                 ..Default::default()

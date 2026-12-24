@@ -11,6 +11,7 @@ use mockall::automock;
 pub mod config;
 mod dhcp;
 mod dns_client;
+mod error;
 mod fakeip;
 mod filters;
 mod helper;
@@ -21,6 +22,8 @@ mod runtime;
 mod server;
 
 pub use config::{Config, EdnsClientSubnet};
+pub use error::DnsError;
+pub(crate) use fakeip::InMemStore;
 
 pub use filters::PendingMmdb;
 pub use rule_dispatch::RuleDispatch;
@@ -39,7 +42,14 @@ pub use server::exchange_with_resolver;
 pub trait Client: Sync + Send + Debug {
     /// used to identify the client for logging
     fn id(&self) -> String;
-    async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message>;
+    /// Which nameserver configuration this client serves.
+    fn upstream(&self) -> Upstream {
+        Upstream {
+            id: self.id(),
+            ..Default::default()
+        }
+    }
+    async fn exchange(&self, msg: &op::Message) -> Result<op::Message, DnsError>;
 
     /// Drop any established upstream connection so the next exchange opens
     /// a new one.
@@ -53,15 +63,59 @@ pub enum ResolverKind {
     System,
 }
 
-#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolverStats {
     pub queries: u64,
+    pub queries_by_type: QueryTypeCounts,
     pub cache_hits: u64,
     pub upstream_queries: u64,
+    /// Resolutions that failed after every nameserver was tried.
     pub failures: u64,
+    /// Failed exchanges with single nameservers.
+    pub upstream_attempt_failures: u64,
+    pub timeouts: u64,
+    pub nxdomain: u64,
+    pub servfail: u64,
     pub fallback_queries: u64,
     pub upstream_duration_us_total: u64,
+    pub upstream_duration_ms_p50: Option<f64>,
+    pub upstream_duration_ms_p95: Option<f64>,
+    pub upstreams: Vec<UpstreamStats>,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct QueryTypeCounts {
+    pub a: u64,
+    pub aaaa: u64,
+    pub other: u64,
+}
+
+/// Exchanges this resolver made with one nameserver, uncached checks included.
+/// One given up because another nameserver answered first is not counted.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamStats {
+    /// Unique, and never contains a DoH path: that can be a secret.
+    pub name: String,
+    pub proxy: Option<String>,
+    pub interface: Option<String>,
+    pub successes: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub success_rate: Option<f64>,
+    pub duration_ms_average: Option<f64>,
+}
+
+/// The configuration that tells nameservers apart. No `Debug`, as `path` can
+/// be a secret.
+#[derive(Default, PartialEq)]
+pub struct Upstream {
+    id: String,
+    path: Option<String>,
+    proxy: Option<String>,
+    interface: Option<String>,
+    respects_rules: bool,
 }
 
 impl ResolverStats {
@@ -98,17 +152,19 @@ pub trait ClashResolver: Sync + Send {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::IpAddr>>;
+    ) -> Result<Option<std::net::IpAddr>, DnsError>;
+    /// Every IPv4 address of `host`, in the order to try them.
     async fn resolve_v4(
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv4Addr>>;
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsError>;
+    /// Every IPv6 address of `host`, in the order to try them.
     async fn resolve_v6(
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv6Addr>>;
+    ) -> Result<Vec<std::net::Ipv6Addr>, DnsError>;
 
     /// Resolve all IPv4 and IPv6 addresses for Happy Eyeballs dual-stack racing
     /// (RFC 8305).
@@ -116,7 +172,7 @@ pub trait ClashResolver: Sync + Send {
         &self,
         host: &str,
         enhanced: bool,
-    ) -> anyhow::Result<Vec<std::net::IpAddr>> {
+    ) -> Result<Vec<std::net::IpAddr>, DnsError> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(vec![ip]);
         }
@@ -131,32 +187,26 @@ pub trait ClashResolver: Sync + Send {
                 (Err(_), Err(err)) => return Err(err),
                 results => results,
             };
-            let mut addrs = Vec::new();
-            if let Ok(Some(v6)) = v6 {
-                addrs.push(std::net::IpAddr::V6(v6));
-            }
-            if let Ok(Some(v4)) = v4 {
-                addrs.push(std::net::IpAddr::V4(v4));
-            }
-            Ok(addrs)
+            let v6 = v6.unwrap_or_default().into_iter().map(Into::into);
+            let v4 = v4.unwrap_or_default().into_iter().map(Into::into);
+            Ok(v6.chain(v4).collect())
         } else {
-            match self.resolve_v4(host, enhanced).await? {
-                Some(v4) => Ok(vec![std::net::IpAddr::V4(v4)]),
-                None => Ok(Vec::new()),
-            }
+            let v4 = self.resolve_v4(host, enhanced).await?;
+            Ok(v4.into_iter().map(Into::into).collect())
         }
     }
 
     async fn cached_for(&self, ip: std::net::IpAddr) -> Option<String>;
 
     /// Used for DNS Server
-    async fn exchange(&self, message: &op::Message) -> anyhow::Result<op::Message>;
+    async fn exchange(&self, message: &op::Message)
+    -> Result<op::Message, DnsError>;
 
     /// Like `exchange`, but never answers from the response cache.
     async fn exchange_uncached(
         &self,
         message: &op::Message,
-    ) -> anyhow::Result<op::Message> {
+    ) -> Result<op::Message, DnsError> {
         self.exchange(message).await
     }
 

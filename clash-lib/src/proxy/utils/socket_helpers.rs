@@ -1,11 +1,15 @@
 use super::platform::must_bind_socket_on_interface;
 use crate::{app::net::OutboundInterface, common::socket_mark::SocketMark};
 
-use futures::{StreamExt, io, stream::FuturesUnordered};
+use futures::{Stream, StreamExt, io};
 use socket2::TcpKeepalive;
 use std::{
+    collections::VecDeque,
+    future::poll_fn,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::{Pin, pin},
     sync::atomic::{AtomicBool, Ordering},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -114,6 +118,8 @@ fn binding_for(
     }
 }
 
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 #[instrument(skip(so_mark))]
 pub async fn new_tcp_stream(
     endpoint: SocketAddr,
@@ -141,7 +147,7 @@ pub async fn new_tcp_stream(
     socket.set_nonblocking(true)?;
 
     timeout(
-        Duration::from_secs(10),
+        TCP_CONNECT_TIMEOUT,
         TcpSocket::from_std_stream(socket.into()).connect(endpoint),
     )
     .await?
@@ -151,81 +157,124 @@ pub async fn new_tcp_stream(
 /// 5.2).
 pub const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(200);
 
-/// Sorts socket addresses according to RFC 8305 Section 5 (Happy Eyeballs v2).
-///
-/// IPv6 and IPv4 addresses are interleaved, starting with IPv6:
-/// `[v6_0, v4_0, v6_1, v4_1, ...]`
-pub fn sort_addrs_happy_eyeballs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    let (v6, v4): (Vec<SocketAddr>, Vec<_>) =
-        addrs.iter().partition(|a| a.is_ipv6());
-    let (mut v6, mut v4) = (v6.into_iter(), v4.into_iter());
-    let mut sorted = Vec::with_capacity(addrs.len());
-    loop {
-        match (v6.next(), v4.next()) {
-            (None, None) => return sorted,
-            (a6, a4) => sorted.extend(a6.into_iter().chain(a4)),
-        }
-    }
-}
-
 /// Connects to one of the candidate endpoints using Happy Eyeballs v2 (RFC
 /// 8305).
 ///
-/// Addresses are sorted and interleaved (IPv6 first). The preferred address is
-/// dialed immediately. If the first attempt does not connect within
-/// [`HAPPY_EYEBALLS_DELAY`], subsequent candidates are dialed in parallel.
-/// Whichever TCP connection succeeds first is returned immediately,
-/// and the remaining in-flight attempts are aborted.
-#[instrument(skip(so_mark))]
+/// The first address is dialed immediately, and later ones join the race as
+/// they arrive. Families alternate, IPv6 first. If the first attempt does not
+/// connect within [`HAPPY_EYEBALLS_DELAY`], subsequent candidates are dialed in
+/// parallel. Whichever TCP connection succeeds first is returned immediately,
+/// and the remaining in-flight attempts are aborted. Large answers share
+/// the same time budget as a two-address race.
+#[instrument(skip(addrs, so_mark))]
 pub async fn new_tcp_stream_happy_eyeballs(
-    endpoints: &[SocketAddr],
+    addrs: impl Stream<Item = SocketAddr>,
     iface: Option<&OutboundInterface>,
     so_mark: Option<SocketMark>,
 ) -> std::io::Result<TcpStream> {
-    if endpoints.is_empty() {
-        return Err(std::io::Error::other("no destination address provided"));
-    }
-    let dial = |addr: SocketAddr| {
-        let iface = iface.cloned();
-        async move { (new_tcp_stream(addr, iface.as_ref(), so_mark).await, addr) }
-    };
+    race_tcp(addrs, |addr| new_tcp_stream(addr, iface, so_mark)).await
+}
 
-    let mut candidates = sort_addrs_happy_eyeballs(endpoints).into_iter();
-    let mut in_flight = FuturesUnordered::new();
+async fn race_tcp<F>(
+    addrs: impl Stream<Item = SocketAddr>,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<TcpStream>
+where
+    F: Future<Output = io::Result<TcpStream>>,
+{
+    // Enough for two choices per family.
+    const MAX_IN_FLIGHT: usize = 4;
+    // RFC 8305 section 5: the minimum gap, after a quick refusal.
+    const MIN_DELAY: Duration = Duration::from_millis(10);
+
+    let mut addrs = pin!(addrs.fuse());
+    let (mut v6, mut v4) = (VecDeque::new(), VecDeque::new());
+    let mut prefer_v6 = true;
+    let mut total = 0usize;
+    let mut in_flight: Vec<(Instant, SocketAddr, Pin<Box<F>>)> =
+        Vec::with_capacity(MAX_IN_FLIGHT);
+    let mut launched: Option<Instant> = None;
     let mut last_error = None;
-    let delay = tokio::time::sleep(HAPPY_EYEBALLS_DELAY);
-    tokio::pin!(delay);
+    let deadline = tokio::time::sleep(TCP_CONNECT_TIMEOUT + HAPPY_EYEBALLS_DELAY);
+    tokio::pin!(deadline);
 
     loop {
-        // Nothing left racing: dial the next candidate without waiting
-        // (RFC 8305 Section 5.2).
-        if in_flight.is_empty() {
-            let Some(addr) = candidates.next() else { break };
-            in_flight.push(dial(addr));
-            delay.as_mut().reset(Instant::now() + HAPPY_EYEBALLS_DELAY);
+        let has_candidate = !(v6.is_empty() && v4.is_empty());
+        if in_flight.is_empty() && !has_candidate && addrs.is_done() {
+            return Err(last_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no destination address provided",
+                )
+            }));
+        }
+        let gap = if in_flight.is_empty() {
+            MIN_DELAY
+        } else {
+            HAPPY_EYEBALLS_DELAY
+        };
+        let mut next_dial = launched.map(|at| at + gap);
+        // With every slot taken, the oldest attempt gives way once it had its
+        // share of the time: at least a second.
+        if in_flight.len() == MAX_IN_FLIGHT
+            && let Some((started, ..)) = in_flight.first()
+        {
+            let windows = total.div_ceil(MAX_IN_FLIGHT).min(10) as u32;
+            next_dial =
+                next_dial.max(Some(*started + TCP_CONNECT_TIMEOUT / windows));
         }
         tokio::select! {
-            Some((res, addr)) = in_flight.next() => match res {
-                Ok(stream) => {
-                    trace!(%addr, "happy eyeballs: connection established");
-                    return Ok(stream);
+            biased;
+            (index, res) = poll_fn(|cx| {
+                for (i, (_, _, attempt)) in in_flight.iter_mut().enumerate() {
+                    if let Poll::Ready(res) = attempt.as_mut().poll(cx) {
+                        return Poll::Ready((i, res));
+                    }
                 }
-                Err(err) => {
-                    trace!(%addr, error = %err, "happy eyeballs: connection attempt failed");
-                    last_error = Some(err);
+                Poll::Pending
+            }) => {
+                let (_, addr, _) = in_flight.remove(index);
+                match res {
+                    Ok(stream) => {
+                        trace!(%addr, "happy eyeballs: connection established");
+                        return Ok(stream);
+                    }
+                    Err(err) => {
+                        trace!(%addr, error = %err, "happy eyeballs: connection attempt failed");
+                        last_error = Some(err);
+                    }
                 }
-            },
-            () = &mut delay, if candidates.len() > 0 => {
-                if let Some(addr) = candidates.next() {
-                    in_flight.push(dial(addr));
+            }
+            () = &mut deadline => return Err(io::ErrorKind::TimedOut.into()),
+            // Before the timer, so that addresses known by now are in order.
+            next = addrs.next(), if !addrs.is_done() => {
+                if let Some(addr) = next {
+                    total += 1;
+                    if addr.is_ipv6() { &mut v6 } else { &mut v4 }.push_back(addr);
                 }
-                delay.as_mut().reset(Instant::now() + HAPPY_EYEBALLS_DELAY);
+            }
+            () = async {
+                if let Some(at) = next_dial {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if has_candidate => {
+                let (first, second) = if prefer_v6 {
+                    (&mut v6, &mut v4)
+                } else {
+                    (&mut v4, &mut v6)
+                };
+                if let Some(addr) = first.pop_front().or_else(|| second.pop_front()) {
+                    prefer_v6 = addr.is_ipv4();
+                    if in_flight.len() == MAX_IN_FLIGHT {
+                        in_flight.remove(0);
+                    }
+                    let now = Instant::now();
+                    launched = Some(now);
+                    in_flight.push((now, addr, Box::pin(connect(addr))));
+                }
             }
         }
     }
-
-    Err(last_error
-        .unwrap_or_else(|| std::io::Error::other("all connection attempts failed")))
 }
 
 /// Synchronous core of [`new_udp_socket`], for callers that need a std
@@ -374,6 +423,7 @@ pub fn try_create_dualstack_tcplistener(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::stream;
     use std::{net::SocketAddrV6, time::Duration};
 
     #[cfg(windows)]
@@ -645,24 +695,160 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_sort_addrs_happy_eyeballs() {
-        let v4_1: SocketAddr = "1.1.1.1:80".parse().unwrap();
-        let v4_2: SocketAddr = "2.2.2.2:80".parse().unwrap();
-        let v6_1: SocketAddr = "[2001:db8::1]:80".parse().unwrap();
-        let v6_2: SocketAddr = "[2001:db8::2]:80".parse().unwrap();
+    #[tokio::test(start_paused = true)]
+    async fn late_addresses_join_the_same_schedule() -> anyhow::Result<()> {
+        let a: SocketAddr = "192.0.2.1:443".parse()?;
+        let b: SocketAddr = "192.0.2.2:443".parse()?;
+        let c: SocketAddr = "[2001:db8::1]:443".parse()?;
+        let d: SocketAddr = "[2001:db8::2]:443".parse()?;
+        for (late_ms, expected) in [
+            (0, vec![(0, c), (200, a), (400, d), (600, b)]),
+            (50, vec![(0, a), (200, c), (400, b), (600, d)]),
+            (200, vec![(0, a), (200, c), (400, b), (600, d)]),
+            (210, vec![(0, a), (200, b), (400, c), (600, d)]),
+            (1400, vec![(0, a), (200, b)]),
+        ] {
+            let start = Instant::now();
+            let late = stream::once(async move {
+                if late_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(late_ms)).await;
+                }
+                stream::iter([c, d])
+            })
+            .flatten();
+            let calls = std::cell::RefCell::new(Vec::new());
+            let race = race_tcp(stream::iter([a, b]).chain(late), |addr| {
+                calls.borrow_mut().push((start.elapsed().as_millis(), addr));
+                std::future::pending()
+            });
+            assert!(timeout(Duration::from_millis(700), race).await.is_err());
+            assert_eq!(calls.into_inner(), expected, "late by {late_ms} ms");
+        }
+        Ok(())
+    }
 
-        // Dual-stack: should interleave starting with IPv6
-        let sorted = super::sort_addrs_happy_eyeballs(&[v4_1, v4_2, v6_1, v6_2]);
-        assert_eq!(sorted, vec![v6_1, v4_1, v6_2, v4_2]);
+    #[tokio::test(start_paused = true)]
+    async fn late_address_gets_a_slot_when_the_first_window_stalls()
+    -> anyhow::Result<()> {
+        let first = (1..=4).map(|n| SocketAddr::from(([192, 0, 2, n], 443)));
+        let late: SocketAddr = "[2001:db8::1]:443".parse()?;
+        let addrs = stream::iter(first).chain(stream::once(async move {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            late
+        }));
+        let calls = std::cell::RefCell::new(Vec::new());
+        let race = race_tcp(addrs, |addr| {
+            calls.borrow_mut().push(addr);
+            std::future::pending()
+        });
+        assert!(timeout(Duration::from_secs(6), race).await.is_err());
+        assert_eq!(calls.borrow().len(), 5);
+        assert_eq!(calls.borrow().last(), Some(&late));
+        Ok(())
+    }
 
-        // Single family IPv4
-        let sorted_v4 = super::sort_addrs_happy_eyeballs(&[v4_1, v4_2]);
-        assert_eq!(sorted_v4, vec![v4_1, v4_2]);
+    #[tokio::test(start_paused = true)]
+    async fn refused_dials_wait_for_late_addresses() -> anyhow::Result<()> {
+        let first: SocketAddr = "[2001:db8::1]:443".parse()?;
+        let late: SocketAddr = "192.0.2.1:443".parse()?;
+        let addrs =
+            stream::once(async move { first }).chain(stream::once(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                late
+            }));
+        let start = Instant::now();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = race_tcp(addrs, |addr| {
+            calls.borrow_mut().push((start.elapsed().as_millis(), addr));
+            std::future::ready(Err(io::ErrorKind::ConnectionRefused.into()))
+        })
+        .await;
+        assert!(
+            matches!(result, Err(err) if err.kind() == io::ErrorKind::ConnectionRefused)
+        );
+        assert_eq!(calls.into_inner(), [(0, first), (80, late)]);
+        Ok(())
+    }
 
-        // Single family IPv6
-        let sorted_v6 = super::sort_addrs_happy_eyeballs(&[v6_1, v6_2]);
-        assert_eq!(sorted_v6, vec![v6_1, v6_2]);
+    #[tokio::test(start_paused = true)]
+    async fn large_answer_bounds_pending_dials_and_total_time() -> io::Result<()> {
+        let endpoints: Vec<_> = (1..=64)
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .collect();
+        let live = std::rc::Rc::new(());
+        let peak = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let result = timeout(
+            Duration::from_secs(15),
+            race_tcp(stream::iter(endpoints), |_| {
+                let ticket = live.clone();
+                peak.set(peak.get().max(std::rc::Rc::strong_count(&live) - 1));
+                async move {
+                    let _keep_alive = ticket;
+                    std::future::pending().await
+                }
+            }),
+        )
+        .await;
+        assert_eq!(peak.get(), 4);
+        assert_eq!(std::rc::Rc::strong_count(&live), 1);
+        assert!(
+            matches!(result?, Err(err) if err.kind() == io::ErrorKind::TimedOut)
+        );
+        assert_eq!(start.elapsed(), TCP_CONNECT_TIMEOUT + HAPPY_EYEBALLS_DELAY);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fallback_gets_time_when_the_first_window_stalls() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let working = listener.local_addr()?;
+        let stream = std::cell::Cell::new(Some(TcpStream::connect(working).await?));
+        let mut endpoints: Vec<_> = (1..=4)
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .collect();
+        endpoints.push(working);
+
+        tokio::time::pause();
+        let start = Instant::now();
+        let connected = race_tcp(stream::iter(endpoints), |addr| {
+            let stream = &stream;
+            async move {
+                if addr != working {
+                    tokio::time::sleep(TCP_CONNECT_TIMEOUT).await;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                stream
+                    .take()
+                    .ok_or_else(|| io::Error::other("duplicate dial"))
+            }
+        })
+        .await?;
+        assert_eq!(connected.peer_addr()?, working);
+        assert!(start.elapsed() < TCP_CONNECT_TIMEOUT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_attempts_do_not_hide_later_addresses() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let working = listener.local_addr()?;
+        let mut endpoints: Vec<_> = (1..=8)
+            .map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .collect();
+        endpoints.push(working);
+        let start = Instant::now();
+        let stream = race_tcp(stream::iter(endpoints), |addr| async move {
+            if addr != working {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            TcpStream::connect(addr).await
+        })
+        .await?;
+        assert_eq!(stream.peer_addr()?, working);
+        assert!(start.elapsed() >= Duration::from_millis(80));
+        Ok(())
     }
 
     #[tokio::test]
@@ -676,7 +862,7 @@ mod tests {
             format!("127.0.0.1:{non_listening_port}").parse().unwrap();
 
         let stream = super::new_tcp_stream_happy_eyeballs(
-            &[dummy_addr, working_addr],
+            stream::iter([dummy_addr, working_addr]),
             None,
             None,
         )

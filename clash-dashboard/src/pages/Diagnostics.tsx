@@ -15,7 +15,7 @@ function bytes(value?: number): string {
   return value == null ? '—' : formatBytes(value);
 }
 
-function milliseconds(value?: number): string {
+function milliseconds(value?: number | null): string {
   return value == null ? '—' : `${value.toFixed(1)} ms`;
 }
 
@@ -78,16 +78,17 @@ export function Diagnostics() {
           <button disabled={checking || !host.trim()} className="px-4 py-2 rounded-lg text-sm font-medium text-white disabled:opacity-50" style={{ background: '#0071e3' }}>{checking ? t('diagnostics.checking') : t('diagnostics.runCheck')}</button>
         </form>
         {diagnosticError && <p className="mt-3 text-sm" style={{ color: '#ff3b30' }}>{diagnosticError}</p>}
-        {diagnostic ? <div className="grid gap-2 mt-4 sm:grid-cols-3">{diagnostic.stages.map((stage) => (
-          <div key={stage.name} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
-            <div className="flex justify-between gap-2 text-sm font-medium"><span>{stage.name.replaceAll('_', ' ')}</span><span>{stage.durationMs.toFixed(1)} ms</span></div>
-            <div className="mt-1 text-xs" style={{ color: stage.status === 'failure' || stage.status === 'unhealthy' || stage.status === 'not_found' ? '#ff3b30' : stage.status === 'unknown' || stage.status === 'no_answer' ? 'var(--color-text-tertiary)' : '#34c759' }}>{stage.status}</div>
-            {stage.address && <div className="mt-1 text-xs font-mono">{stage.address}</div>}
-            {stage.target && <div className="mt-1 text-xs">{t('diagnostics.target')}: {stage.target}</div>}
-            {stage.rule && <div className="mt-1 text-xs">{t('diagnostics.rule')}: {stage.rule.type} {stage.rule.payload}</div>}
-            {stage.error && <div className="mt-1 text-xs break-words" style={{ color: '#ff3b30' }}>{stage.error}</div>}
-          </div>
-        ))}</div> : !diagnosticError && <p className="mt-3 text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDiagnostic')}</p>}
+        {diagnostic ? <div className="mt-4">
+          <div className="text-xs">{t('diagnostics.target')}: {diagnostic.chains.length > 0 ? [...diagnostic.chains].reverse().join(' → ') : diagnostic.target}</div>
+          {diagnostic.rule && <div className="mt-1 text-xs">{t('diagnostics.rule')}: {diagnostic.rule.type} {diagnostic.rule.payload}</div>}
+          <div className="grid gap-2 mt-2 sm:grid-cols-3">{diagnostic.stages.map((stage, index) => (
+            <div key={index} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}>
+              <div className="flex justify-between gap-2 text-sm font-medium"><span>{stage.name.replaceAll('_', ' ')}</span><span>{stage.durationMs.toFixed(1)} ms</span></div>
+              <div className="mt-1 text-xs" style={{ color: stage.outcome === 'failure' ? '#ff3b30' : '#34c759' }}>{stage.outcome}</div>
+              {stage.error && <div className="mt-1 text-xs break-words" style={{ color: '#ff3b30' }}>{stage.error}</div>}
+            </div>
+          ))}</div>
+        </div> : !diagnosticError && <p className="mt-3 text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDiagnostic')}</p>}
       </section>
 
       <div className="grid gap-4 lg:grid-cols-2">
@@ -97,7 +98,10 @@ export function Diagnostics() {
         </section>
         <section className={cards}>
           <div className="flex items-center gap-2 mb-3"><Server size={17} color="#0071e3" /><h2 className="font-semibold">{t('diagnostics.dnsTitle')}</h2></div>
-          {dns ? <div className="grid grid-cols-2 gap-3 text-sm">{[[t('diagnostics.queries'), dns.queries], [t('diagnostics.cacheHitRate'), percent(dns.cacheHitRate)], [t('diagnostics.upstream'), dns.upstreamQueries], [t('diagnostics.failures'), dns.failures], [t('diagnostics.fallback'), dns.fallbackQueries], [t('diagnostics.upstreamTime'), dns.upstreamDurationMsAverage == null ? '—' : `${dns.upstreamDurationMsAverage.toFixed(2)} ms`]].map(([label, value]) => <div key={String(label)} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}><div className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{label}</div><div className="mt-1 font-semibold">{value}</div></div>)}</div> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDnsStats')}</p>}
+          {dns ? <>
+            <div className="grid grid-cols-2 gap-3 text-sm">{[[t('diagnostics.queries'), dns.queries], [`A / AAAA / ${t('diagnostics.otherTypes')}`, dns.queriesByType ? `${dns.queriesByType.a} / ${dns.queriesByType.aaaa} / ${dns.queriesByType.other}` : '—'], [t('diagnostics.cacheHitRate'), percent(dns.cacheHitRate)], [t('diagnostics.upstream'), dns.upstreamQueries], [t('diagnostics.fallback'), dns.fallbackQueries], [t('diagnostics.upstreamTime'), milliseconds(dns.upstreamDurationMsAverage)], [t('diagnostics.upstreamPercentiles'), `${milliseconds(dns.upstreamDurationMsP50)} / ${milliseconds(dns.upstreamDurationMsP95)}`], [t('diagnostics.failures'), dns.failures], [t('diagnostics.attemptFailures'), dns.upstreamAttemptFailures ?? '—'], [t('diagnostics.timeouts'), dns.timeouts ?? '—'], ['NXDOMAIN / SERVFAIL', `${dns.nxdomain ?? '—'} / ${dns.servfail ?? '—'}`]].map(([label, value]) => <div key={String(label)} className="rounded-xl p-3" style={{ background: 'var(--color-fill-subtle)' }}><div className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>{label}</div><div className="mt-1 font-semibold">{value}</div></div>)}</div>
+            {!!dns.upstreams?.length && <div className="mt-3 overflow-x-auto"><table className="w-full text-left text-xs"><thead><tr style={{ color: 'var(--color-text-tertiary)' }}><th className="py-2">{t('diagnostics.nameserver')}</th><th>{t('diagnostics.successRate')}</th><th>{t('diagnostics.upstreamTime')}</th><th>{t('diagnostics.timeouts')}</th></tr></thead><tbody>{dns.upstreams.map((upstream) => <tr key={upstream.name} style={{ borderTop: '1px solid var(--color-separator-subtle)' }}><td className="py-2 pr-2 font-mono break-all">{upstream.name}{[upstream.proxy, upstream.interface].filter(Boolean).map((via) => ` · ${via}`)}</td><td>{upstream.successRate == null ? '—' : percent(upstream.successRate)}</td><td>{milliseconds(upstream.durationMsAverage)}</td><td>{upstream.timeouts}</td></tr>)}</tbody></table></div>}
+          </> : <p className="text-sm" style={{ color: 'var(--color-text-tertiary)' }}>{t('diagnostics.noDnsStats')}</p>}
         </section>
       </div>
 

@@ -8,30 +8,29 @@ use self::{
 
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-    common::{errors::new_io_error, io::SendHeader},
+    common::{errors::ProxyError, io::SendHeader},
     impl_default_connector,
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse,
+        PlainProxyAPIResponse, ProxyInfo,
         datagram::PacketDatagram,
         shadowsocks::map_cipher,
         transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        utils::{DirectConnector, RemoteConnector},
     },
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use shadowsocks::{
     ProxyClientStream, ProxySocket, ServerConfig, config::ServerType,
     context::Context, relay::udprelay::proxy_socket::UdpSocketType,
 };
-use std::{collections::HashMap, fmt::Debug, io, net::SocketAddr, sync::Arc};
+use std::{fmt::Debug, io, net::SocketAddr, sync::Arc};
 use tracing::debug;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -98,14 +97,14 @@ impl Handler {
             self.opts.password.to_owned(),
             map_cipher(self.opts.cipher.as_str())?,
         )
-        .map_err(|e| new_io_error(e.to_string()))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
     }
 }
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
-        self.opts.name.as_str()
+    fn identity(&self) -> &ProxyName {
+        &self.opts.name
     }
 
     fn server_name(&self) -> Option<&str> {
@@ -134,10 +133,7 @@ impl OutboundHandler for Handler {
         self.connect_stream_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -156,10 +152,7 @@ impl OutboundHandler for Handler {
         self.connect_datagram_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -193,13 +186,13 @@ impl OutboundHandler for Handler {
             .proxy_stream(stream, sess, resolver)
             .await
             .inspect_err(|err| {
-                sess.connect_diagnostics.record(
+                sess.connect_diagnostics.record_failure(
                     ConnectStageName::ProxyHandshake,
                     handshake_started,
-                    &Err(io::Error::new(err.kind(), err.to_string())),
+                    err,
                 );
             })?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -213,17 +206,8 @@ impl OutboundHandler for Handler {
         // Before the socket is opened, which has to be of the same family.
         let server_ip = proxy_server_resolver(&resolver)
             .resolve(&self.opts.server, false)
-            .await
-            .map_err(|x| {
-                new_io_error(format!(
-                    "failed to resolve {}: {}",
-                    self.opts.server, x
-                ))
-            })?
-            .ok_or(new_io_error(format!(
-                "failed to resolve {}",
-                self.opts.server
-            )))?;
+            .await?
+            .ok_or_else(|| ProxyError::Resolve(self.opts.server.clone()))?;
         let server_addr = SocketAddr::new(server_ip, self.opts.port);
         let Connected {
             io: socket, chain, ..
@@ -243,7 +227,7 @@ impl OutboundHandler for Handler {
             ShadowsocksUdpIo::new(socket),
         );
         let d = PacketDatagram::new(ShadowsocksPacketIo::new(socket, server_addr));
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -251,17 +235,15 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert("cipher".to_owned(), Box::new(self.opts.cipher.clone()) as _);
-        if self.opts.plugin.is_some() {
-            m.insert("plugin".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            cipher: Some(self.opts.cipher.clone()),
+            plugin: self.opts.plugin.is_some().then(|| true.into()),
+            ..Default::default()
         }
-        m
     }
 }
 
@@ -347,7 +329,7 @@ mod tests {
         let container = get_ss_runner(port).await?;
 
         let opts = HandlerOptions {
-            name: "test-ss".to_owned(),
+            name: "test-ss".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port,
@@ -358,9 +340,7 @@ mod tests {
         };
 
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, container, Suite::all()).await
     }
 
@@ -417,7 +397,7 @@ mod tests {
         let client =
             Shadowtls::new("www.feishu.cn".to_owned(), "password".to_owned(), true);
         let opts = HandlerOptions {
-            name: "test-shadowtls".to_owned(),
+            name: "test-shadowtls".into(),
             common_opts: Default::default(),
             server: container2.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: shadow_tls_port,
@@ -489,7 +469,7 @@ mod tests {
             }
         };
         let opts = HandlerOptions {
-            name: "test-obfs".to_owned(),
+            name: "test-obfs".into(),
             common_opts: Default::default(),
             server: container2.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: obfs_port,
@@ -534,7 +514,7 @@ mod tests {
             false,
         )?;
         let opts = HandlerOptions {
-            name: "test-obfs".to_owned(),
+            name: "test-obfs".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: ss_port,

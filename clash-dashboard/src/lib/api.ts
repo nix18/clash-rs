@@ -185,6 +185,17 @@ export interface ProxyQualityReport {
   proxies: ProxyQuality[];
 }
 
+export interface DnsUpstreamStats {
+  name: string;
+  proxy: string | null;
+  interface: string | null;
+  successes: number;
+  failures: number;
+  timeouts: number;
+  successRate: number | null;
+  durationMsAverage: number | null;
+}
+
 export interface DnsStats {
   queries: number;
   cacheHits: number;
@@ -194,21 +205,24 @@ export interface DnsStats {
   fallbackQueries: number;
   upstreamDurationUsTotal: number;
   upstreamDurationMsAverage: number | null;
+  // Missing from older cores.
+  queriesByType?: { a: number; aaaa: number; other: number };
+  upstreamAttemptFailures?: number;
+  timeouts?: number;
+  nxdomain?: number;
+  servfail?: number;
+  upstreamDurationMsP50?: number | null;
+  upstreamDurationMsP95?: number | null;
+  upstreams?: DnsUpstreamStats[];
 }
 
 export interface NetworkDiagnostic {
   host: string;
   network: string;
-  stages: Array<{
-    name: string;
-    status: string;
-    durationMs: number;
-    address?: string;
-    target?: string;
-    outbound?: string;
-    rule?: { type: string; payload: string };
-    error?: string;
-  }>;
+  target: string;
+  rule?: { type: string; payload: string } | null;
+  chains: string[];
+  stages: ConnectStage[];
 }
 
 export interface RulePreview {

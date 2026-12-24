@@ -10,7 +10,7 @@ use bytes::{BufMut, BytesMut};
 
 use crate::{
     common::io::chunked::{ChunkDecoder, ChunkEncoder, ChunkedStream, Frame},
-    proxy::{AnyStream, transport::VisionOptions},
+    proxy::{AnyStream, ProxyError, transport::VisionOptions},
 };
 
 /// Vision command bytes (first byte of each frame header).
@@ -78,7 +78,7 @@ pub fn new_vision_stream(
     opts: Option<VisionOptions>,
 ) -> io::Result<VisionStream> {
     let uuid_bytes = uuid::Uuid::parse_str(&uuid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid UUID"))?
+        .map_err(|_| ProxyError::InvalidConfig("invalid UUID".into()))?
         .into_bytes();
     Ok(ChunkedStream::new(
         inner,
@@ -212,6 +212,31 @@ mod tests {
         let content = buf[offset + 5..offset + 5 + clan].to_vec();
         let next = offset + 5 + clan + plen as usize;
         (cmd, content, plen, next)
+    }
+
+    #[tokio::test]
+    async fn an_empty_write_sends_only_the_request() -> anyhow::Result<()> {
+        let (client, mut server) = tokio::io::duplex(65536);
+        let request = crate::common::io::SendHeader::new(
+            super::super::stream::VlessStream::new_with_diagnostics(
+                Box::new(client),
+                TEST_UUID_STR,
+                &("target.test".to_owned(), 443).try_into()?,
+                false,
+                Some("xtls-rprx-vision".to_owned()),
+                Default::default(),
+            )?,
+        );
+        let uuid = TEST_UUID_STR.to_owned();
+        let mut vs = new_vision_stream(Box::new(request), uuid, None)?;
+        assert_eq!(vs.write(&[]).await?, 0);
+        vs.flush().await?;
+        drop(vs);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await?;
+        assert_eq!(sent[1..17], TEST_UUID);
+        assert!(sent.ends_with(b"target.test"));
+        Ok(())
     }
 
     #[tokio::test]

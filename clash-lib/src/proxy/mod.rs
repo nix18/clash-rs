@@ -1,14 +1,14 @@
 use crate::{
-    app::dns::ThreadSafeDNSResolver, proxy::datagram::UdpPacket, session::Session,
+    app::dns::ThreadSafeDNSResolver,
+    proxy::datagram::UdpPacket,
+    session::{ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use futures::{Sink, Stream};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
 use std::{
-    collections::HashMap,
     fmt::{Debug, Display},
     io,
     sync::Arc,
@@ -33,7 +33,7 @@ pub mod plugin;
 #[derive(Clone, Default)]
 pub struct Plugins {
     #[cfg(feature = "plugin")]
-    by_type: Arc<HashMap<String, Arc<plugin::LoadedPlugin>>>,
+    by_type: Arc<std::collections::HashMap<String, Arc<plugin::LoadedPlugin>>>,
 }
 #[cfg(all(any(target_os = "linux", target_os = "android"), feature = "tproxy"))]
 pub mod tproxy;
@@ -91,18 +91,7 @@ pub use options::HandlerCommonOptions;
 #[cfg(test)]
 pub mod mocks;
 
-#[derive(thiserror::Error, Debug)]
-pub enum ProxyError {
-    #[error(transparent)]
-    Io(#[from] io::Error),
-    #[error("proxy error: {0}")]
-    General(String),
-    #[error("invalid url: {0}")]
-    InvalidUrl(String),
-    #[allow(dead_code)]
-    #[error("socks5 error: {0}")]
-    Socks5(String),
-}
+pub use crate::common::errors::ProxyError;
 
 /// A proxy stream: `AsyncRead + AsyncWrite`, plus an optional
 /// `underlying_socket()` capability.
@@ -156,6 +145,10 @@ where
 #[cfg(test)]
 impl ProxyStream for tokio_test::io::Mock {}
 
+/// Test helper: holds what is written until it is flushed, like WebSocket.
+#[cfg(test)]
+impl ProxyStream for tokio::io::BufWriter<tokio::io::DuplexStream> {}
+
 /// Sends and receives UDP packets.
 pub trait ProxyDatagram:
     Stream<Item = UdpPacket> + Sink<UdpPacket, Error = io::Error> + Send + Sync + Unpin
@@ -176,14 +169,14 @@ pub type AnyDatagram = Box<dyn ProxyDatagram>;
 /// reaches the destination first, then each hop and group back to the client.
 pub struct Connected<T> {
     pub io: T,
-    pub chain: Vec<String>,
+    pub chain: Vec<ProxyName>,
     /// How many names at the end of `chain` belong to the connection that
     /// carries this one.
     carrier_len: usize,
 }
 
 impl<T> Connected<T> {
-    pub fn new(io: T, proxy: &str) -> Self {
+    pub fn new(io: T, proxy: impl Into<ProxyName>) -> Self {
         Self::via(io, proxy, Vec::new())
     }
 
@@ -197,9 +190,13 @@ impl<T> Connected<T> {
     }
 
     /// Opened by `proxy` over a connection that goes through `chain`.
-    pub fn via(io: T, proxy: &str, mut chain: Vec<String>) -> Self {
+    pub fn via(
+        io: T,
+        proxy: impl Into<ProxyName>,
+        mut chain: Vec<ProxyName>,
+    ) -> Self {
         let carrier_len = chain.len();
-        chain.insert(0, proxy.to_owned());
+        chain.insert(0, proxy.into());
         Self {
             io,
             chain,
@@ -208,17 +205,22 @@ impl<T> Connected<T> {
     }
 
     /// Adds the group that chose this connection.
-    pub fn through(mut self, group: &str) -> Self {
-        self.chain.push(group.to_owned());
+    pub fn through(mut self, group: impl Into<ProxyName>) -> Self {
+        self.chain.push(group.into());
         self
     }
 
     /// Adds the group that chose this hop of a relay. The hops that carry it
     /// stay behind it.
-    pub fn through_hop(mut self, group: &str) -> Self {
+    pub fn through_hop(mut self, group: impl Into<ProxyName>) -> Self {
         let carrier = self.chain.len() - self.carrier_len;
-        self.chain.insert(carrier, group.to_owned());
+        self.chain.insert(carrier, group.into());
         self
+    }
+
+    /// The names of `chain`, for display.
+    pub fn names(&self) -> Vec<String> {
+        self.chain.iter().map(ToString::to_string).collect()
     }
 }
 
@@ -309,8 +311,13 @@ pub enum ConnectorType {
 
 #[async_trait]
 pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
+    /// Its name, and the proxy provider that loaded it
+    fn identity(&self) -> &ProxyName;
+
     /// The name of the outbound handler
-    fn name(&self) -> &str;
+    fn name(&self) -> &str {
+        self.identity()
+    }
 
     /// The server name of the outbound handler, used for
     /// proxy-server-nameserver resolution
@@ -355,10 +362,10 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         _connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
         error!("tcp relay not supported for {}", self.proto());
-        Err(io::Error::other(format!(
-            "tcp relay not supported for {}",
-            self.proto()
-        )))
+        Err(
+            ProxyError::Unsupported(format!("tcp relay for {}", self.proto()))
+                .into(),
+        )
     }
 
     async fn connect_datagram_with_connector(
@@ -367,10 +374,10 @@ pub trait OutboundHandler: Sync + Send + Unpin + DialWithConnector + Debug {
         _resolver: ThreadSafeDNSResolver,
         _connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedDatagram> {
-        Err(io::Error::other(format!(
-            "udp relay not supported for {}",
-            self.proto()
-        )))
+        Err(
+            ProxyError::Unsupported(format!("udp relay for {}", self.proto()))
+                .into(),
+        )
     }
 
     fn try_as_group_handler(&self) -> Option<&dyn GroupProxyAPIResponse> {
@@ -394,10 +401,68 @@ pub trait DialWithConnector {
     async fn register_connector(&self, _: Arc<dyn RemoteConnector>) {}
 }
 
-/// Plain outbound implements this trait to serialize itself for rest API
-/// response.
-#[async_trait]
+/// The fields a proxy adds to its API entry, depending on its type. Must not
+/// contain passwords, UUIDs or keys: `password` and `private_key` only tell
+/// that there is one.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ProxyInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_cert_verify: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_sni: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alpn: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cipher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alter_id: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obfs: Option<&'static str>,
+    /// `true` for Shadowsocks, else the name of the plugin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_relay_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ephemeral: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_key_set: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<serde_json::Value>,
+}
+
+/// Plain outbound implements this trait to describe itself in the REST API.
 pub trait PlainProxyAPIResponse: OutboundHandler {
-    /// used in the API responses. Must not contain passwords, UUIDs or keys.
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>>;
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo::default()
+    }
 }

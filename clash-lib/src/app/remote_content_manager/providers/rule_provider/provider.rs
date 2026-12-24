@@ -1,11 +1,9 @@
 use std::{
-    collections::HashMap,
     sync::{Arc, PoisonError, RwLock},
     time::Duration,
 };
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, trace, warn};
@@ -18,19 +16,18 @@ use crate::{
         geodata::GeoDataLookup,
         mmdb::MmdbLookup,
         remote_content_manager::providers::{
-            Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
-            fetcher::Fetcher,
+            ParseError, Provider, ProviderInfo, ProviderType, ProviderVehicleType,
+            ThreadSafeProviderVehicle, fetcher::Fetcher,
         },
         router::{RuleMatcher, map_rule_type},
     },
     common::{
         domain_name::{normalize_domain, punycode, unicode_domain},
-        errors::map_io_error,
         succinct_set, trie,
     },
     config::{
         def::{RuleSetBehavior, RuleSetFormat},
-        internal::rule::{RuleKind, RuleType, split_rule_tokens},
+        internal::rule::{RuleKind, RuleType, split_rule_options},
     },
     session::Session,
 };
@@ -57,6 +54,7 @@ pub struct FastClassicalRules {
     asns: std::collections::HashSet<u32>,
     other_rules: Vec<Box<dyn RuleMatcher>>,
     find_process: bool,
+    resolve_ip: bool,
 }
 
 impl Default for FastClassicalRules {
@@ -76,6 +74,7 @@ impl FastClassicalRules {
             asns: std::collections::HashSet::new(),
             other_rules: Vec::new(),
             find_process: false,
+            resolve_ip: false,
         }
     }
 
@@ -145,6 +144,8 @@ pub trait RuleProvider: Provider {
     fn should_find_process(&self) -> bool {
         false
     }
+    /// Whether a rule needs the IP of a domain.
+    fn should_resolve_ip(&self) -> bool;
     fn format(&self) -> RuleSetFormat;
     /// Returns up to `limit` rules as strings. Only Classical providers return
     /// non-empty results; Domain/IPCIDR data structures don't support
@@ -162,7 +163,23 @@ pub type ThreadSafeRuleProvider = Arc<dyn RuleProvider + Send + Sync>;
 type RuleUpdater =
     Box<dyn Fn(RuleSet) -> BoxFuture<'static, ()> + Send + Sync + 'static>;
 type RuleParser =
-    Box<dyn Fn(&[u8]) -> anyhow::Result<RuleSet> + Send + Sync + 'static>;
+    Box<dyn Fn(&[u8]) -> Result<RuleSet, RuleParseError> + Send + Sync + 'static>;
+
+#[derive(Debug, thiserror::Error)]
+enum RuleParseError {
+    #[error(transparent)]
+    Config(#[from] Error),
+    #[error(transparent)]
+    Parse(#[from] ParseError),
+    #[error(transparent)]
+    Mrs(#[from] super::mrs::MrsError),
+    #[error("failed to initialize inline rule provider {name}: {source}")]
+    Inline {
+        name: String,
+        #[source]
+        source: Error,
+    },
+}
 
 pub struct RuleProviderImpl {
     name: String,
@@ -279,14 +296,12 @@ impl RuleProviderImpl {
         let mmdb_clone = mmdb.clone();
         let geodata_clone = geodata.clone();
         let parser: RuleParser =
-            Box::new(move |input: &[u8]| -> anyhow::Result<RuleSet> {
+            Box::new(move |input: &[u8]| -> Result<RuleSet, RuleParseError> {
                 match current_format {
                     RuleSetFormat::Yaml => {
                         let scheme: ProviderScheme = serde_yaml::from_slice(input)
                             .map_err(|x| {
-                            Error::InvalidConfig(format!(
-                                "rule provider parse error (yaml) {n_parser}: {x}"
-                            ))
+                            ParseError::new("rule", &n_parser, x)
                         })?;
 
                         // Fn: we need to clone the values anyway to avoid
@@ -304,7 +319,7 @@ impl RuleProviderImpl {
                             mmdb_clone.clone(),
                             geodata_clone.clone(),
                         )
-                        .map_err(anyhow::Error::new)
+                        .map_err(RuleParseError::from)
                     }
                     RuleSetFormat::Text => {
                         let text = std::str::from_utf8(input).map_err(|e| {
@@ -336,21 +351,20 @@ impl RuleProviderImpl {
                             mmdb_clone.clone(),
                             geodata_clone.clone(),
                         )
-                        .map_err(anyhow::Error::new)
+                        .map_err(RuleParseError::from)
                     }
                     RuleSetFormat::Mrs => {
                         if matches!(current_behavior, RuleSetBehavior::Classical) {
-                            return Err(anyhow::Error::new(Error::InvalidConfig(
-                                format!(
-                                    "MRS format is not supported for classical \
-                                     behavior in rule provider {n_parser}"
-                                ),
-                            )));
+                            return Err(Error::InvalidConfig(format!(
+                                "MRS format is not supported for classical \
+                                 behavior in rule provider {n_parser}"
+                            ))
+                            .into());
                         }
                         // Parse MRS format using the updated function
                         // signature. It directly
                         // returns the required RuleContent.
-                        super::mrs::rules_mrs_parse(input, current_behavior)
+                        Ok(super::mrs::rules_mrs_parse(input, current_behavior)?)
                     }
                 }
             });
@@ -405,6 +419,14 @@ impl RuleProvider for RuleProviderImpl {
         matches!(&self.rules().content, RuleContent::Classical(fast) if fast.find_process)
     }
 
+    fn should_resolve_ip(&self) -> bool {
+        match &self.rules().content {
+            RuleContent::Domain(_) => false,
+            RuleContent::Ipcidr(_) => true,
+            RuleContent::Classical(fast) => fast.resolve_ip,
+        }
+    }
+
     fn format(&self) -> RuleSetFormat {
         self.format
     }
@@ -446,7 +468,7 @@ impl Provider for RuleProviderImpl {
 
         if let Some(fetcher) = &self.fetcher {
             trace!("initializing rule provider {} with fetcher", self.name());
-            fetcher.start().await.map_err(map_io_error)?;
+            fetcher.start().await?;
         } else {
             trace!("initializing inline rule provider {}", self.name());
             let rules = make_rules(
@@ -463,14 +485,13 @@ impl Provider for RuleProviderImpl {
                         resolver.rule_set_loaded(&self.name).await;
                     }
                 }
-                Err(e) => {
+                Err(source) => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!(
-                            "failed to initialize inline rule provider {}: {}",
-                            self.name(),
-                            e
-                        ),
+                        RuleParseError::Inline {
+                            name: self.name().to_owned(),
+                            source,
+                        },
                     ));
                 }
             }
@@ -480,7 +501,7 @@ impl Provider for RuleProviderImpl {
 
     async fn update(&self) -> std::io::Result<()> {
         if let Some(fetcher) = &self.fetcher {
-            let changed = fetcher.update().await.map_err(map_io_error)?;
+            let changed = fetcher.update().await?;
             debug!(
                 "rule provider {} updated. changed? {}",
                 self.name(),
@@ -493,25 +514,17 @@ impl Provider for RuleProviderImpl {
         Ok(())
     }
 
-    async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {
-        let mut m: HashMap<String, Box<dyn ESerialize + Send>> = HashMap::new();
-
-        m.insert("name".to_owned(), Box::new(self.name().to_string()));
-        m.insert("type".to_owned(), Box::new(self.typ().to_string()));
-        m.insert(
-            "vehicleType".to_owned(),
-            Box::new(self.vehicle_type().to_string()),
-        );
-
-        if let Some(fetcher) = &self.fetcher {
-            m.insert("updatedAt".to_owned(), Box::new(fetcher.updated_at().await));
+    async fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            updated_at: match &self.fetcher {
+                Some(fetcher) => Some(fetcher.updated_at().await),
+                None => None,
+            },
+            behavior: Some(self.behavior().to_string()),
+            format: Some(self.format().to_string()),
+            rule_count: Some(self.rules().rule_count),
+            ..ProviderInfo::new(self)
         }
-
-        m.insert("behavior".to_owned(), Box::new(self.behavior().to_string()));
-        m.insert("format".to_owned(), Box::new(self.format().to_string()));
-        m.insert("ruleCount".to_owned(), Box::new(self.rules().rule_count));
-
-        m
     }
 }
 
@@ -522,20 +535,26 @@ fn make_rules(
     mmdb: Option<MmdbLookup>,
     geodata: Option<GeoDataLookup>,
 ) -> Result<RuleSet, Error> {
-    let rule_count = rules.len() as u64;
-    let content = match behavior {
-        RuleSetBehavior::Domain => {
-            let s = make_domain_rules(rules)?;
-            RuleContent::Domain(s.into())
+    Ok(match behavior {
+        RuleSetBehavior::Domain => RuleSet {
+            rule_count: rules.len() as u64,
+            content: RuleContent::Domain(make_domain_rules(rules)?.into()),
+        },
+        RuleSetBehavior::Ipcidr => make_ip_cidr_rules(rules),
+        RuleSetBehavior::Classical => {
+            let is_empty = rules.is_empty();
+            let rules = make_classical_rules(rules, mmdb, geodata);
+            // Fail, so that an update does not replace working rules.
+            if rules.raw_rules.is_empty() && !is_empty {
+                return Err(Error::InvalidConfig(
+                    "no usable rule in the rule set".to_owned(),
+                ));
+            }
+            RuleSet {
+                rule_count: rules.raw_rules.len() as u64,
+                content: RuleContent::Classical(Box::new(rules)),
+            }
         }
-        RuleSetBehavior::Ipcidr => return Ok(make_ip_cidr_rules(rules)),
-        RuleSetBehavior::Classical => RuleContent::Classical(Box::new(
-            make_classical_rules(rules, mmdb, geodata)?,
-        )),
-    };
-    Ok(RuleSet {
-        content,
-        rule_count,
     })
 }
 
@@ -565,11 +584,25 @@ fn make_ip_cidr_rules(rules: Vec<String>) -> RuleSet {
     }
 }
 
+/// Parses a rule without a target: the RULE-SET rule holds it.
+fn parse_classical_rule(rule: &str) -> Result<RuleType, Error> {
+    let invalid = || Error::InvalidConfig("invalid rule line".to_owned());
+    let (proto, rest) = rule.split_once(',').ok_or_else(invalid)?;
+    let proto = proto.trim();
+    let (payload, params) = split_rule_options(rest);
+    if payload.contains(',')
+        && !matches!(proto, "DOMAIN-REGEX" | "AND" | "OR" | "NOT")
+    {
+        return Err(invalid());
+    }
+    RuleType::new(proto, payload, "", Some(params))
+}
+
 fn make_classical_rules(
     rules: Vec<String>,
     mmdb: Option<MmdbLookup>,
     geodata: Option<GeoDataLookup>,
-) -> Result<FastClassicalRules, Error> {
+) -> FastClassicalRules {
     let mut raw_rules = Vec::new();
     let mut exact_domains = std::collections::HashSet::new();
     let mut domain_suffix_trie = crate::common::domain_trie::DomainSuffixTrie::new();
@@ -577,27 +610,27 @@ fn make_classical_rules(
     let mut ip_cidr = CidrTrie::new();
     let mut asns = std::collections::HashSet::new();
     let mut other_rules = Vec::new();
+    let mut resolve_ip = false;
 
     for rule in rules {
-        // A regex may hold an unbalanced parenthesis, so only composite rules
-        // are split around them.
-        let parts = match rule.split_once(',') {
-            Some((kind, _)) if matches!(kind.trim(), "AND" | "OR" | "NOT") => {
-                split_rule_tokens(&rule)
+        // One bad line must not disable the others.
+        let parsed = parse_classical_rule(&rule).and_then(|rule_type| {
+            let matcher = map_rule_type(
+                rule_type.clone(),
+                mmdb.clone(),
+                geodata.clone(),
+                None,
+            )?;
+            Ok((rule_type, matcher))
+        });
+        let (rule_type, rule_matcher) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                warn!("ignoring rule `{rule}` in rule set: {e}");
+                continue;
             }
-            _ => rule.split(',').map(str::trim).collect(),
         };
-
-        // the rule inside RULE-SET is slightly different from the rule in
-        // config the target is always empty as it's held in the
-        // RULE-SET container let's parse it manually
-        let rule_type = match parts.as_slice() {
-            [proto, payload] => RuleType::new(proto, payload, "", None),
-            [proto, payload, params @ ..] => {
-                RuleType::new(proto, payload, "", Some(params.to_vec()))
-            }
-            _ => Err(Error::InvalidConfig(format!("invalid rule line: {rule}"))),
-        }?;
+        resolve_ip |= rule_matcher.should_resolve_ip();
 
         let options = rule_type.options();
         let indexed = match rule_type.kind() {
@@ -624,8 +657,6 @@ fn make_classical_rules(
             _ => false,
         };
 
-        let rule_matcher =
-            map_rule_type(rule_type, mmdb.clone(), geodata.clone(), None)?;
         raw_rules.push(raw_rule(rule_matcher.as_ref()));
         if !indexed {
             other_rules.push(rule_matcher);
@@ -641,7 +672,8 @@ fn make_classical_rules(
         None
     };
 
-    Ok(FastClassicalRules {
+    FastClassicalRules {
+        resolve_ip,
         find_process: other_rules.iter().any(|r| r.should_find_process()),
         raw_rules,
         exact_domains,
@@ -650,7 +682,7 @@ fn make_classical_rules(
         ip_cidr,
         asns,
         other_rules,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -779,7 +811,7 @@ mod tests {
         });
 
         assert_ok!(provider.initialize().await);
-        let metadata = serde_json::to_value(provider.as_map().await).unwrap();
+        let metadata = serde_json::to_value(provider.info().await).unwrap();
         assert_eq!(metadata["ruleCount"], 2);
 
         assert!(provider.search(&Session {
@@ -1007,7 +1039,7 @@ mod tests {
             ..RuleProviderOptions::for_test("ipcidr-test", RuleSetBehavior::Ipcidr)
         });
         assert_ok!(provider.initialize().await);
-        let metadata = serde_json::to_value(provider.as_map().await).unwrap();
+        let metadata = serde_json::to_value(provider.info().await).unwrap();
         assert_eq!(metadata["ruleCount"], 4);
 
         // IP destination
@@ -1118,13 +1150,28 @@ mod tests {
     }
 
     #[test]
-    fn classical_rules_reject_nested_rule_sets() {
-        for rule in ["RULE-SET,other", "AND,((RULE-SET,other),(NETWORK,TCP))"] {
-            let err = super::make_classical_rules(vec![rule.to_owned()], None, None)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
-            assert!(err.contains("inside a rule provider"), "{err}");
+    fn unusable_classical_rules_are_skipped() {
+        let rules = super::make_classical_rules(
+            [
+                "RULE-SET,other",
+                "AND,((RULE-SET,other),(NETWORK,TCP))",
+                "URL-REGEX,^http",
+                "DOMAIN,a.test,PROXY",
+                "IP-CIDR,300.0.0.0/8",
+                "DOMAIN",
+                r"DOMAIN-REGEX,^b{1,3}\.test$",
+            ]
+            .map(str::to_owned)
+            .into(),
+            None,
+            None,
+        );
+        assert_eq!(rules.list_rules(10), [r"DomainRegex,^b{1,3}\.test$"]);
+
+        for (rules, usable) in [(vec!["DOMAIN".to_owned()], false), (vec![], true)] {
+            let set =
+                super::make_rules(RuleSetBehavior::Classical, rules, None, None);
+            assert_eq!(set.is_ok(), usable);
         }
     }
 
@@ -1134,7 +1181,7 @@ mod tests {
             vec!["AND,((DOMAIN-SUFFIX,example.com),(DST-PORT,443))".to_owned()],
             None,
             None,
-        )?;
+        );
         let sess = |port| Session {
             destination: SocksAddr::Domain("a.example.com".to_owned(), port),
             ..Default::default()
@@ -1153,7 +1200,7 @@ mod tests {
             ],
             None,
             None,
-        )?;
+        );
         for (domain, expected) in [
             ("xn--meinbcher-u9a.test", Some("DomainKeyword,b\u{fc}cher")),
             ("my-SHOP.test", Some("DomainKeyword,shop")),
@@ -1174,7 +1221,7 @@ mod tests {
             vec!["DOMAIN-REGEX,^[^(]+$,interface=en0".to_owned()],
             None,
             None,
-        )?;
+        );
         let sess = Session {
             destination: SocksAddr::Domain("example.com".to_owned(), 443),
             ..Default::default()

@@ -2,6 +2,7 @@ use crate::{
     Error,
     common::{http::HttpHeaders, utils::default_bool_true},
     config::utils,
+    session::ProxyName,
 };
 use serde::{Deserialize, de::value::MapDeserializer};
 use serde_yaml::Value;
@@ -96,38 +97,53 @@ pub enum OutboundProxyProtocol {
     Plugin(OutboundPlugin),
 }
 
-impl OutboundProxyProtocol {
-    pub fn name(&self) -> &str {
-        match &self {
-            OutboundProxyProtocol::Direct(direct) => &direct.name,
-            OutboundProxyProtocol::Reject(reject) => &reject.name,
+/// Borrows the name field, whichever protocol it is.
+macro_rules! name_field {
+    ($proxy:expr, $($borrow:tt)+) => {
+        match $proxy {
+            OutboundProxyProtocol::Direct(direct) => $($borrow)+ direct.name,
+            OutboundProxyProtocol::Reject(reject) => $($borrow)+ reject.name,
             #[cfg(feature = "shadowsocks")]
-            OutboundProxyProtocol::Ss(ss) => &ss.common_opts.name,
-            OutboundProxyProtocol::Socks5(socks5) => &socks5.common_opts.name,
-            OutboundProxyProtocol::Anytls(anytls) => &anytls.common_opts.name,
-            OutboundProxyProtocol::Trojan(trojan) => &trojan.common_opts.name,
-            OutboundProxyProtocol::Vmess(vmess) => &vmess.common_opts.name,
-            OutboundProxyProtocol::Vless(vless) => &vless.common_opts.name,
+            OutboundProxyProtocol::Ss(ss) => $($borrow)+ ss.common_opts.name,
+            OutboundProxyProtocol::Socks5(socks5) => $($borrow)+ socks5.common_opts.name,
+            OutboundProxyProtocol::Anytls(anytls) => $($borrow)+ anytls.common_opts.name,
+            OutboundProxyProtocol::Trojan(trojan) => $($borrow)+ trojan.common_opts.name,
+            OutboundProxyProtocol::Vmess(vmess) => $($borrow)+ vmess.common_opts.name,
+            OutboundProxyProtocol::Vless(vless) => $($borrow)+ vless.common_opts.name,
             #[cfg(feature = "wireguard")]
-            OutboundProxyProtocol::Wireguard(wireguard) => {
-                &wireguard.common_opts.name
-            }
+            OutboundProxyProtocol::Wireguard(wireguard) => $($borrow)+ wireguard.common_opts.name,
             #[cfg(feature = "onion")]
-            OutboundProxyProtocol::Tor(tor) => &tor.name,
+            OutboundProxyProtocol::Tor(tor) => $($borrow)+ tor.name,
             #[cfg(feature = "tuic")]
-            OutboundProxyProtocol::Tuic(tuic) => &tuic.common_opts.name,
+            OutboundProxyProtocol::Tuic(tuic) => $($borrow)+ tuic.common_opts.name,
             #[cfg(feature = "naive")]
-            OutboundProxyProtocol::Naive(naive) => &naive.common_opts.name,
-            OutboundProxyProtocol::Hysteria2(hysteria2) => &hysteria2.name,
+            OutboundProxyProtocol::Naive(naive) => $($borrow)+ naive.common_opts.name,
+            OutboundProxyProtocol::Hysteria2(hysteria2) => $($borrow)+ hysteria2.name,
             #[cfg(feature = "ssh")]
-            OutboundProxyProtocol::Ssh(ssh) => &ssh.common_opts.name,
+            OutboundProxyProtocol::Ssh(ssh) => $($borrow)+ ssh.common_opts.name,
             #[cfg(feature = "shadowquic")]
-            OutboundProxyProtocol::ShadowQuic(sq) => &sq.common_opts.name,
+            OutboundProxyProtocol::ShadowQuic(sq) => $($borrow)+ sq.common_opts.name,
             #[cfg(feature = "tailscale")]
-            OutboundProxyProtocol::Tailscale(ts) => &ts.name,
+            OutboundProxyProtocol::Tailscale(ts) => $($borrow)+ ts.name,
             #[cfg(feature = "plugin")]
-            OutboundProxyProtocol::Plugin(p) => &p.name,
+            OutboundProxyProtocol::Plugin(p) => $($borrow)+ p.name,
         }
+    };
+}
+
+impl OutboundProxyProtocol {
+    pub fn name(&self) -> &ProxyName {
+        name_field!(self, &)
+    }
+
+    /// An entry of this proxy provider.
+    pub fn from_provider(
+        mapping: HashMap<String, Value>,
+        provider: &str,
+    ) -> Result<Self, Error> {
+        let mut proxy = Self::try_from(mapping)?;
+        name_field!(&mut proxy, &mut).provider = Some(provider.to_owned());
+        Ok(proxy)
     }
 }
 
@@ -209,7 +225,7 @@ pub fn builtin_types() -> &'static [&'static str] {
 #[cfg(feature = "plugin")]
 #[derive(Debug, Clone)]
 pub struct OutboundPlugin {
-    pub name: String,
+    pub name: ProxyName,
     /// The plugin serving this proxy: the entry's `type`.
     pub plugin: String,
     pub server: Option<String>,
@@ -229,7 +245,7 @@ impl OutboundPlugin {
         let name = field("name")?.ok_or("missing field `name`")?;
         let plugin = field("type")?.ok_or("missing field `type`")?;
         Ok(Self {
-            name,
+            name: name.into(),
             plugin,
             server: field("server")?,
             connect_via: field("dialer-proxy")?.or(field("connect-via")?),
@@ -290,7 +306,7 @@ impl Display for OutboundProxyProtocol {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub struct CommonConfigOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub server: String,
     pub port: u16,
     /// this can be a proxy name or a group name
@@ -308,7 +324,9 @@ pub struct CommonConfigOptions {
 pub struct OutboundNaive {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub username: String,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     /// HTTP/2 by default; QUIC when true.
     #[serde(default)]
@@ -331,13 +349,13 @@ pub struct OutboundNaive {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundDirect {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundReject {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 #[cfg(feature = "shadowsocks")]
@@ -347,6 +365,7 @@ pub struct OutboundShadowsocks {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
     pub cipher: String,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     #[serde(default = "default_bool_true")]
     pub udp: bool,
@@ -359,7 +378,9 @@ pub struct OutboundShadowsocks {
 pub struct OutboundSocks5 {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub username: Option<String>,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub password: Option<String>,
     #[serde(default = "Default::default")]
     pub tls: bool,
@@ -405,6 +426,7 @@ pub struct XhttpOpt {
 #[serde(rename_all = "kebab-case")]
 pub struct RealityOpt {
     pub public_key: String,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub short_id: Option<String>,
 }
 
@@ -413,6 +435,7 @@ pub struct RealityOpt {
 pub struct OutboundAnytls {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
@@ -445,10 +468,13 @@ pub struct OutboundAnytls {
 pub struct OutboundTrojan {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     pub alpn: Option<Vec<String>>,
     pub sni: Option<String>,
     pub skip_cert_verify: Option<bool>,
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
+    pub fingerprint: Option<String>,
     pub udp: Option<bool>,
     pub network: Option<String>,
     pub grpc_opts: Option<GrpcOpt>,
@@ -473,6 +499,8 @@ pub struct OutboundVmess {
     pub udp: Option<bool>,
     pub tls: Option<bool>,
     pub skip_cert_verify: Option<bool>,
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
+    pub fingerprint: Option<String>,
     #[serde(alias = "servername")]
     pub server_name: Option<String>,
     pub network: Option<String>,
@@ -498,6 +526,8 @@ pub struct OutboundVless {
     pub udp: Option<bool>,
     pub tls: Option<bool>,
     pub skip_cert_verify: Option<bool>,
+    /// SHA-256 of the server's certificate in hex. It may be self-signed then.
+    pub fingerprint: Option<String>,
     #[serde(alias = "servername")]
     pub server_name: Option<String>,
     pub network: Option<String>,
@@ -537,14 +567,15 @@ pub struct OutboundWireguard {
     pub remote_dns_resolve: Option<bool>,
     pub dns: Option<Vec<String>>,
     pub allowed_ips: Option<Vec<String>>,
-    pub reserved_bits: Option<Vec<u8>>,
+    #[serde(alias = "reserved")]
+    pub reserved_bits: Option<utils::Reserved>,
 }
 
 #[cfg(feature = "onion")]
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTor {
-    pub name: String,
+    pub name: ProxyName,
     pub interface: Option<String>,
     pub routing_mark: Option<crate::common::socket_mark::SocketMark>,
 }
@@ -556,6 +587,7 @@ pub struct OutboundTuic {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
     pub uuid: uuid::Uuid,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     /// override field 'server' dns record
     pub ip: Option<String>,
@@ -595,8 +627,10 @@ pub struct OutboundShadowQuic {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
     /// jls password, must be the same as the server
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     /// jls username, must be the same as the server
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub username: String,
     /// server name, must be the same as the server jls_upstream
     /// domain name
@@ -634,10 +668,14 @@ pub struct OutboundShadowQuic {
 pub struct OutboundSsh {
     #[serde(flatten)]
     pub common_opts: CommonConfigOptions,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub username: String,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub password: Option<String>,
     pub private_key: Option<String>,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub private_key_passphrase: Option<String>,
+    /// Public keys to accept from the server. Any is accepted if not set.
     pub host_key: Option<Vec<String>>,
     pub host_key_algorithms: Option<Vec<String>>,
     pub totp_opt: Option<TotpOption>,
@@ -647,7 +685,7 @@ pub struct OutboundSsh {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundTailscale {
-    pub name: String,
+    pub name: ProxyName,
     pub state_dir: Option<String>,
     pub auth_key: Option<String>,
     pub hostname: Option<String>,
@@ -704,7 +742,7 @@ pub struct Totp {
 #[derive(Clone, serde::Serialize, serde::Deserialize, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct OutboundHysteria2 {
-    pub name: String,
+    pub name: ProxyName,
     pub server: String,
     pub port: u16,
     /// port hopping
@@ -712,8 +750,10 @@ pub struct OutboundHysteria2 {
     /// port hopping interval in seconds (defaults to 30s)
     #[serde(alias = "hop_interval")]
     pub hop_interval: Option<u64>,
+    #[serde(deserialize_with = "utils::deserialize_text")]
     pub password: String,
     pub obfs: Option<Hysteria2Obfs>,
+    #[serde(default, deserialize_with = "utils::deserialize_text")]
     pub obfs_password: Option<String>,
     pub alpn: Option<Vec<String>>,
     /// set brutal congestion control, need compare with tx which is received by
@@ -1334,6 +1374,42 @@ mod smart_tests {
 #[cfg(test)]
 mod anytls_tests {
     use super::{OutboundProxyProtocol, OutboundProxyProtocol::Anytls};
+
+    #[test]
+    fn proxies_accept_unquoted_numeric_credentials() -> anyhow::Result<()> {
+        for (yaml, fields) in [
+            (
+                "{type: trojan, password: 123456}",
+                &[("/password", "123456")][..],
+            ),
+            (
+                "{type: socks5, username: 1, password: 2}",
+                &[("/username", "1"), ("/password", "2")],
+            ),
+            ("{type: socks5}", &[]),
+            (
+                "{type: hysteria2, password: 1, obfs-password: }",
+                &[("/password", "1")],
+            ),
+            (
+                "{type: vless, uuid: u, reality-opts: {public-key: k, short-id: \
+                 12345678}}",
+                &[("/reality-opts/short-id", "12345678")],
+            ),
+        ] {
+            let mut config: serde_yaml::Mapping = serde_yaml::from_str(yaml)?;
+            config.insert("name".into(), "a".into());
+            config.insert("server".into(), "a.test".into());
+            config.insert("port".into(), 443.into());
+            let proxy: OutboundProxyProtocol =
+                serde_yaml::from_value(config.into())?;
+            let proxy = serde_json::to_value(proxy)?;
+            for (field, text) in fields {
+                assert_eq!(proxy.pointer(field), Some(&(*text).into()), "{yaml}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_anytls_deserialize() {

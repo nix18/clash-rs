@@ -1,5 +1,4 @@
-use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, io, sync::Arc};
+use std::{io, sync::Arc};
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
@@ -12,13 +11,13 @@ use crate::{
     proxy::{
         Connected, ConnectedDatagram, ConnectedStream, transport::TransportLayer,
     },
-    session::{ConnectStageName, Session, SocksAddr},
+    session::{ConnectStageName, ProxyName, Session, SocksAddr},
 };
 
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse,
-    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
+    utils::{DirectConnector, RemoteConnector},
 };
 pub use pool::PoolOptions;
 use pool::{Route, SessionPool};
@@ -92,7 +91,7 @@ pub(crate) fn relay_buffer_size() -> usize {
 }
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -169,18 +168,17 @@ impl Handler {
         };
         while let Some(session) = self.pool.take(&route) {
             match session.open_stream(destination, put_back()).await {
-                Ok(stream) => return Ok(Connected::new(stream, self.name())),
+                Ok(stream) => return Ok(Connected::new(stream, self)),
                 Err(err) => {
                     debug!("anytls {} idle session failed: {err}", self.name())
                 }
             }
         }
-        let Connected { io, chain, .. } = self
-            .dial(sess, resolver, GLOBAL_DIRECT_CONNECTOR.as_ref())
-            .await?;
+        let Connected { io, chain, .. } =
+            self.dial(sess, resolver, &DirectConnector).await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, put_back()).await?;
-        Ok(Connected::via(stream, self.name(), chain))
+        Ok(Connected::via(stream, self, chain))
     }
 
     /// Opens a stream to `destination` on a session of its own, because the
@@ -196,7 +194,7 @@ impl Handler {
             self.dial(sess, resolver, connector).await?;
         let session = self.connect_session(io).await?;
         let stream = session.open_stream(destination, drop).await?;
-        Ok(Connected::via(stream, self.name(), chain))
+        Ok(Connected::via(stream, self, chain))
     }
 
     async fn dial(
@@ -260,7 +258,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -297,10 +295,7 @@ impl OutboundHandler for Handler {
                 sess.connect_diagnostics.record(
                     ConnectStageName::ProxyHandshake,
                     handshake_started,
-                    &result
-                        .as_ref()
-                        .map(|_| ())
-                        .map_err(|err| io::Error::other(err.to_string())),
+                    &result,
                 );
                 result
             }
@@ -340,10 +335,7 @@ impl OutboundHandler for Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::ProxyHandshake,
             handshake_started,
-            &handshake_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::other(err.to_string())),
+            &handshake_result,
         );
         handshake_result
     }
@@ -370,16 +362,14 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        if self.opts.tls.is_some() {
-            m.insert("tls".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            tls: self.opts.tls.is_some().then_some(true),
+            ..Default::default()
         }
-        m
     }
 }
 
@@ -453,7 +443,7 @@ mod tests {
     fn make_handler(udp: bool, with_tls: bool) -> Handler {
         use crate::proxy::transport::{TLSOptions, TlsClient, TransportLayer};
         Handler::new(HandlerOptions {
-            name: "test".to_owned(),
+            name: "test".into(),
             common_opts: Default::default(),
             server: "127.0.0.1".to_owned(),
             port: 10002,
@@ -517,20 +507,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_as_map_required_fields() {
+    async fn test_info_required_fields() {
         let h = make_handler(false, false);
-        let map = h.as_map().await;
-        assert!(map.contains_key("server"));
-        assert!(map.contains_key("port"));
-        assert!(!map.contains_key("password"));
-        assert!(!map.contains_key("tls"), "tls absent when None");
+        let info = h.info();
+        assert!(info.server.is_some());
+        assert!(info.port.is_some());
+        assert!(info.password.is_none());
+        assert!(info.tls.is_none(), "tls absent when None");
     }
 
     #[tokio::test]
-    async fn test_as_map_optional_flags() {
+    async fn test_info_optional_flags() {
         let h = make_handler(true, true);
-        let map = h.as_map().await;
-        assert!(map.contains_key("tls"), "tls present when Some");
+        assert_eq!(h.info().tls, Some(true), "tls present when Some");
     }
 
     // ---- write_frame / read_frame tests ----
@@ -562,7 +551,7 @@ mod tests {
         let err = write_frame(&mut a, CMD_PSH, 1, &oversized)
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
     // ---- session reuse tests ----
@@ -731,11 +720,7 @@ mod tests {
         for connection in 0..2 {
             let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
             let mut stream = handler
-                .connect_stream_with_connector(
-                    &sess,
-                    resolver,
-                    GLOBAL_DIRECT_CONNECTOR.as_ref(),
-                )
+                .connect_stream_with_connector(&sess, resolver, &DirectConnector)
                 .await?
                 .io;
             echo(&mut stream).await?;
@@ -865,7 +850,7 @@ mod tests {
         let runner = get_runner(host_port).await?;
 
         let opts = HandlerOptions {
-            name: "test-anytls".to_owned(),
+            name: "test-anytls".into(),
             common_opts: Default::default(),
             server: runner.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 10002,

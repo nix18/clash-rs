@@ -15,15 +15,18 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     task::{Context, Poll, ready},
     time::Duration,
 };
 
 use bytes::{Bytes, BytesMut};
-use futures::{SinkExt, StreamExt, stream::FuturesUnordered};
+use futures::{SinkExt, StreamExt, TryFutureExt, stream::FuturesUnordered};
 use h3_quinn::Connection as H3QuinnConnection;
-use quinn::{Connection, Endpoint, ServerConfig};
+use quinn::{
+    AsyncUdpSocket, Connection, Endpoint, EndpointConfig, Runtime, ServerConfig,
+    TokioRuntime,
+};
 use quinn_proto::crypto::rustls::QuicServerConfig;
 use tokio::{
     sync::mpsc,
@@ -37,9 +40,11 @@ use crate::{
     common::{io::join_prefixed, tls::resolve_server_cert_and_key},
     config::internal::listener::InboundUser,
     proxy::{
+        ProxyError,
         datagram::{PacketDatagram, PacketIo, UdpPacket, sink_closed},
         hysteria2::codec::{Hy2TcpReqCodec, Hy2TcpResp, Hy2TcpRespEncoder},
-        inbound::InboundHandlerTrait,
+        inbound::{InboundHandlerTrait, Serving},
+        transport::handshake_deadline,
         utils::{AllowLan, SourceFilter, ToCanonical},
     },
     session::{Network, Session, SocksAddr, Type},
@@ -65,19 +70,11 @@ pub(super) fn build_quic_server_config(
     let mut tls_config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("hysteria2 TLS config error: {e}"),
-            )
-        })?;
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     tls_config.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_server_config: QuicServerConfig =
-        tls_config.try_into().map_err(|e| {
-            std::io::Error::other(format!(
-                "failed to build hysteria2 QUIC server config: {e}"
-            ))
-        })?;
+    let quic_server_config: QuicServerConfig = tls_config
+        .try_into()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
     let mut server_config = ServerConfig::with_crypto(Arc::new(quic_server_config));
     // Allow datagrams for UDP proxying
@@ -131,6 +128,8 @@ pub struct Hysteria2Inbound {
     server_config: ServerConfig,
     password: String,
     users_rx: tokio::sync::watch::Receiver<Vec<InboundUser>>,
+    /// The listening socket, for as long as something uses it.
+    socket: Mutex<Option<Weak<dyn AsyncUdpSocket>>>,
 }
 
 impl Drop for Hysteria2Inbound {
@@ -153,7 +152,12 @@ impl Hysteria2Inbound {
             server_config,
             password: opts.password,
             users_rx: opts.users_rx,
+            socket: Default::default(),
         })
+    }
+
+    fn lock_socket(&self) -> MutexGuard<'_, Option<Weak<dyn AsyncUdpSocket>>> {
+        self.socket.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -167,9 +171,18 @@ impl InboundHandlerTrait for Hysteria2Inbound {
         false // UDP is multiplexed over QUIC datagrams; no separate UDP socket
     }
 
-    async fn listen_tcp(&self) -> std::io::Result<()> {
-        let endpoint = Endpoint::server(self.server_config.clone(), self.addr)?;
-        let local_addr = endpoint.local_addr()?;
+    async fn listen_tcp(&self) -> std::io::Result<Serving<'_>> {
+        let runtime = Arc::new(TokioRuntime);
+        let socket =
+            runtime.wrap_udp_socket(std::net::UdpSocket::bind(self.addr)?)?;
+        *self.lock_socket() = Some(Arc::downgrade(&socket));
+        let endpoint = CloseOnDrop(Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(self.server_config.clone()),
+            socket,
+            runtime,
+        )?);
+        let local_addr = endpoint.0.local_addr()?;
         let sources = SourceFilter::new(self.allow_lan.clone());
 
         let mut users_rx = self.users_rx.clone();
@@ -182,64 +195,97 @@ impl InboundHandlerTrait for Hysteria2Inbound {
         // end with the listener and release its port.
         let mut handshakes = FuturesUnordered::new();
 
-        loop {
-            tokio::select! {
-                incoming = endpoint.accept() => {
-                    let incoming = match incoming {
-                        Some(i) => i,
-                        None => {
-                            warn!("hysteria2 inbound {}: endpoint closed", self.addr);
-                            break;
-                        }
-                    };
+        Ok(Box::pin(async move {
+            loop {
+                tokio::select! {
+                    incoming = endpoint.0.accept() => {
+                        let incoming = match incoming {
+                            Some(i) => i,
+                            None => {
+                                warn!("hysteria2 inbound {}: endpoint closed", self.addr);
+                                break;
+                            }
+                        };
 
-                    let src_addr = incoming.remote_address().to_canonical();
-                    if !sources.allows(src_addr) {
-                        warn!(
-                            "hysteria2 connection from {src_addr} rejected: \
-                             allow-lan is off"
-                        );
-                        incoming.refuse();
-                        continue;
-                    }
-
-                    handshakes.push(async move { (src_addr, incoming.await) });
-                }
-
-                Some((src_addr, result)) = handshakes.next() => {
-                    let conn = match result {
-                        Ok(conn) => conn,
-                        Err(e) => {
-                            warn!("hysteria2 handshake with {src_addr} failed: {e}");
+                        let src_addr = incoming.remote_address().to_canonical();
+                        if !sources.allows(src_addr) {
+                            warn!(
+                                "hysteria2 connection from {src_addr} rejected: \
+                                 allow-lan is off"
+                            );
+                            incoming.refuse();
                             continue;
                         }
-                    };
-                    tokio::spawn(handle_connection(
-                        conn,
-                        src_addr,
-                        self.dispatcher.clone(),
-                        self.fw_mark,
-                        Arc::clone(&user_map),
-                    ));
-                }
 
-                Ok(()) = users_rx.changed() => {
-                    let users = users_rx.borrow_and_update().clone();
-                    info!(
-                        "hysteria2 inbound {}: user list updated ({} users)",
-                        self.addr,
-                        users.len()
-                    );
-                    user_map = build_user_map(&users, &self.password);
+                        handshakes.push(async move {
+                            let handshake = async { Ok(incoming.await?) };
+                            (src_addr, handshake_deadline(handshake).await)
+                        });
+                    }
+
+                    Some((src_addr, result)) = handshakes.next() => {
+                        let conn = match result {
+                            Ok(conn) => conn,
+                            Err(e) => {
+                                warn!("hysteria2 handshake with {src_addr} failed: {e}");
+                                continue;
+                            }
+                        };
+                        tokio::spawn(handle_connection(
+                            conn,
+                            src_addr,
+                            self.dispatcher.clone(),
+                            self.fw_mark,
+                            Arc::clone(&user_map),
+                        ));
+                    }
+
+                    Ok(()) = users_rx.changed() => {
+                        let users = users_rx.borrow_and_update().clone();
+                        info!(
+                            "hysteria2 inbound {}: user list updated ({} users)",
+                            self.addr,
+                            users.len()
+                        );
+                        user_map = build_user_map(&users, &self.password);
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        }))
     }
 
-    async fn listen_udp(&self) -> std::io::Result<()> {
+    async fn listen_udp(&self) -> std::io::Result<Serving<'_>> {
         // UDP is carried inside QUIC datagrams; no separate UDP socket.
-        Ok(())
+        Ok(Box::pin(std::future::ready(Ok(()))))
+    }
+
+    /// Clients share the listening socket, which stays open until they are told
+    /// that the server is gone.
+    async fn released(&self) {
+        let Some(socket) = self.lock_socket().take() else {
+            return;
+        };
+        let closed = async {
+            while socket.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        if tokio::time::timeout(CLOSE_TIMEOUT, closed).await.is_err() {
+            warn!("hysteria2 inbound {}: socket is still in use", self.addr);
+        }
+    }
+}
+
+/// How long to wait for connections to end once the listener is stopped. QUIC
+/// takes about three round trips, and 3 s for one whose client never replied.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct CloseOnDrop(Endpoint);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close(0u32.into(), b"listener closed");
     }
 }
 
@@ -252,7 +298,8 @@ async fn handle_connection(
     fw_mark: Option<SocketMark>,
     user_map: Arc<HashMap<String, String>>,
 ) {
-    let (inbound_user, _h3_conn) = match authenticate(&conn, &user_map).await {
+    let auth = authenticate(&conn, &user_map).map_err(std::io::Error::other);
+    let (inbound_user, _h3_conn) = match handshake_deadline(auth).await {
         Ok(u) => u,
         Err(e) => {
             debug!("hysteria2 inbound auth failed from {src_addr}: {e}");
@@ -293,16 +340,21 @@ async fn handle_connection(
             Ok((send, recv)) => {
                 let dispatcher = dispatcher.clone();
                 let inbound_user = inbound_user.clone();
+                let conn = conn.clone();
                 tokio::spawn(async move {
-                    handle_tcp_stream(
+                    let stream = handle_tcp_stream(
                         send,
                         recv,
                         src_addr,
                         dispatcher,
                         fw_mark,
                         inbound_user,
-                    )
-                    .await;
+                    );
+                    // The stream keeps the socket open, also while it dials.
+                    tokio::select! {
+                        () = stream => {}
+                        _ = conn.closed() => {}
+                    }
                 });
             }
             Err(e) => {
@@ -323,30 +375,44 @@ async fn handle_connection(
 pub(super) async fn authenticate(
     conn: &Connection,
     user_map: &HashMap<String, String>,
-) -> anyhow::Result<(Option<String>, H3ServerConnection)> {
+) -> std::io::Result<(Option<String>, H3ServerConnection)> {
     use h3::server::RequestResolver;
+    use std::io::Error;
 
     let h3_conn = H3QuinnConnection::new(conn.clone());
-    let mut h3_server = h3::server::builder().build::<_, Bytes>(h3_conn).await?;
+    let mut h3_server = h3::server::builder()
+        .build::<_, Bytes>(h3_conn)
+        .await
+        .map_err(Error::other)?;
 
     let resolver: RequestResolver<_, _> = h3_server
         .accept()
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("no auth request received"))?;
+        .await
+        .map_err(Error::other)?
+        .ok_or_else(|| {
+            ProxyError::Protocol("no hysteria2 auth request received".into())
+        })?;
 
-    let (req, mut stream) = resolver.resolve_request().await?;
+    let (req, mut stream) =
+        resolver.resolve_request().await.map_err(Error::other)?;
+    let response = |builder: http::response::Builder| {
+        builder
+            .body(())
+            .map_err(|e| Error::new(std::io::ErrorKind::InvalidInput, e))
+    };
 
     // The Hysteria2 auth handshake is `POST https://hysteria/auth`. Reject
     // anything else with a 404 so unrelated requests aren't treated as auth.
     if req.method() != http::Method::POST || req.uri().path() != "/auth" {
-        let resp = http::Response::builder().status(404).body(()).unwrap();
+        let resp = response(http::Response::builder().status(404))?;
         let _ = stream.send_response(resp).await;
         let _ = stream.finish().await;
-        return Err(anyhow::anyhow!(
+        return Err(ProxyError::Protocol(format!(
             "unexpected hysteria2 auth request: {} {}",
             req.method(),
             req.uri().path()
-        ));
+        ))
+        .into());
     }
 
     // `http::HeaderMap::get` is case-insensitive, so a single lookup covers any
@@ -365,17 +431,17 @@ pub(super) async fn authenticate(
 
     if let Some(user_name) = matched {
         // Send 233 success response
-        let resp = http::Response::builder()
-            .status(233)
-            .header("Hysteria-CC-RX", "auto")
-            .header("Hysteria-UDP", "true")
-            .header(
-                "Hysteria-Padding",
-                String::from_utf8_lossy(&padding(64..=512)).into_owned(),
-            )
-            .body(())
-            .unwrap();
-        stream.send_response(resp).await?;
+        let resp = response(
+            http::Response::builder()
+                .status(233)
+                .header("Hysteria-CC-RX", "auto")
+                .header("Hysteria-UDP", "true")
+                .header(
+                    "Hysteria-Padding",
+                    String::from_utf8_lossy(&padding(64..=512)).into_owned(),
+                ),
+        )?;
+        stream.send_response(resp).await.map_err(Error::other)?;
         let _ = stream.finish().await;
         let name = if user_name.is_empty() {
             None
@@ -385,17 +451,13 @@ pub(super) async fn authenticate(
         Ok((name, h3_server))
     } else {
         // Send 401 failure response
-        let resp = http::Response::builder()
-            .status(401)
-            .header(
-                "Hysteria-Padding",
-                String::from_utf8_lossy(&padding(64..=512)).into_owned(),
-            )
-            .body(())
-            .unwrap();
+        let resp = response(http::Response::builder().status(401).header(
+            "Hysteria-Padding",
+            String::from_utf8_lossy(&padding(64..=512)).into_owned(),
+        ))?;
         let _ = stream.send_response(resp).await;
         let _ = stream.finish().await;
-        Err(anyhow::anyhow!("invalid password"))
+        Err(ProxyError::AuthenticationFailed("invalid password".into()).into())
     }
 }
 

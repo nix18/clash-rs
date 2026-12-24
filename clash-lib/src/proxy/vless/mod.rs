@@ -1,9 +1,9 @@
 use self::{stream::VlessStream, vision::new_vision_stream};
 use super::{
     AnyStream, ConnectorType, DialWithConnector, HandlerCommonOptions,
-    OutboundHandler, OutboundType, PlainProxyAPIResponse,
+    OutboundHandler, OutboundType, PlainProxyAPIResponse, ProxyInfo,
     transport::TransportLayer,
-    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+    utils::{DirectConnector, RemoteConnector},
 };
 use crate::{
     app::dns::ThreadSafeDNSResolver,
@@ -13,18 +13,17 @@ use crate::{
         Connected, ConnectedDatagram, ConnectedStream,
         datagram::{EmptyPacket, FramedDatagram, LengthPacketCodec},
     },
-    session::{ConnectStageName, Session},
+    session::{ConnectStageName, ProxyName, Session},
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, io, sync::Arc};
+use std::{io, sync::Arc};
 use tracing::debug;
 
 mod stream;
 mod vision;
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -89,10 +88,7 @@ impl Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::ProxyTransport,
             transport_started,
-            &wrapped
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::new(err.kind(), err.to_string())),
+            &wrapped,
         );
         let (s, vision_opts) = wrapped?;
 
@@ -123,7 +119,7 @@ impl Handler {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -157,10 +153,7 @@ impl OutboundHandler for Handler {
         self.connect_stream_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -179,10 +172,7 @@ impl OutboundHandler for Handler {
         self.connect_datagram_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -211,7 +201,7 @@ impl OutboundHandler for Handler {
 
         let handshake_result = self.inner_proxy_stream(stream, sess, false).await;
         let s = handshake_result?;
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -239,7 +229,7 @@ impl OutboundHandler for Handler {
             "vless",
         );
 
-        Ok(Connected::via(Box::new(d), self.name(), chain))
+        Ok(Connected::via(Box::new(d), self, chain))
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -247,16 +237,14 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        if self.opts.tls.is_some() {
-            m.insert("tls".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            tls: self.opts.tls.is_some().then_some(true),
+            ..Default::default()
         }
-        m
     }
 }
 
@@ -514,7 +502,6 @@ mod tests {
         let xhttp_client = XhttpClient::new(
             "example.org".to_owned(),
             "/xhttp/".try_into()?,
-            "auto".to_owned(),
             HashMap::new(),
             None,
         );

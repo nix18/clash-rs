@@ -2,15 +2,15 @@ use hickory_proto::op::Message;
 use serde::Deserialize;
 use std::{future::Future, net::SocketAddr};
 
-mod dummy_keys;
-
 mod handler;
 
 #[cfg(test)]
 mod tls;
 mod utils;
 
-pub use handler::{DEFAULT_DNS_SERVER_TIMEOUT, DNSError, get_dns_listener};
+pub use handler::{
+    DEFAULT_DNS_SERVER_TIMEOUT, DNSError, DnsServers, bind_dns_servers,
+};
 
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "kebab-case")]

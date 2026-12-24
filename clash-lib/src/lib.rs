@@ -47,18 +47,40 @@ pub enum Error {
     #[error("profile error: {0}")]
     ProfileError(String),
     #[error("dns error: {0}")]
-    DNSError(String),
+    Dns(#[from] app::dns::DnsError),
     #[error(transparent)]
     DNSServerError(#[from] watfaq_dns::DNSError),
     #[error("crypto error: {0}")]
     Crypto(String),
-    #[error("operation error: {0}")]
-    Operation(String),
+    #[error("config applied, but listeners failed to start: {}", .0.join("; "))]
+    ListenersFailed(Vec<String>),
+    #[error("shutdown did not finish in {0:?}")]
+    ShutdownTimeout(std::time::Duration),
+    #[error("failed to get network interfaces: {0}")]
+    Interfaces(#[source] network_interface::Error),
+    #[error("proxy {0} not found")]
+    ProxyNotFound(String),
     #[cfg(feature = "tun")]
     #[error(transparent)]
     Tun(oxi_tun::Error),
     #[error(transparent)]
-    Other(#[from] anyhow::Error),
+    ApiServer(#[from] app::api::ApiServerError),
+    #[error(transparent)]
+    Logging(#[from] app::logging::LoggingError),
+    #[error(transparent)]
+    Mmdb(#[from] app::mmdb::MmdbError),
+    #[error("geosite download failed: {0}")]
+    GeoSiteDownload(#[source] app::geodata::GeoDataError),
+    #[error("dashboard download failed: {0}")]
+    DashboardDownload(#[source] app::http_client::HttpError),
+    #[error("geosite database released")]
+    GeoSiteReleased,
+    #[error("{0} timed out")]
+    Timeout(&'static str, #[source] tokio::time::error::Elapsed),
+    #[error("shutting down")]
+    ShuttingDown,
+    #[error(transparent)]
+    ProviderParse(#[from] app::remote_content_manager::providers::ParseError),
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -181,7 +203,9 @@ impl Config {
 enum ConfigCommand {
     Reload(Box<Config>, oneshot::Sender<Result<()>>),
     /// Answers whether any GeoData source is configured (and so updated).
-    UpdateGeo(oneshot::Sender<anyhow::Result<bool>>),
+    UpdateGeo(
+        oneshot::Sender<std::result::Result<bool, app::geo_update::GeoUpdateError>>,
+    ),
 }
 
 pub struct GlobalState {
@@ -392,27 +416,38 @@ pub async fn start(
     // `shutdown_token` itself is only cancelled from outside.
     let stop_token = shutdown_token.child_token();
 
-    let mut api_runner = Arc::new(app::api::ApiRunner::new(
-        controller_cfg.clone(),
-        log_tx.clone(),
-        shared_components.clone(),
-        global_state.clone(),
-        process.clone(),
-        cwd.to_string_lossy().to_string(),
-        Some(stop_token.child_token()),
-    ));
+    let api_cwd = cwd.to_string_lossy().to_string();
+    let new_api_runner = {
+        let components = shared_components.clone();
+        let token = stop_token.clone();
+        let api_process = process.clone();
+        move |controller_cfg| {
+            app::api::ApiRunner::new(
+                controller_cfg,
+                log_tx.clone(),
+                components.clone(),
+                global_state.clone(),
+                api_process.clone(),
+                api_cwd.clone(),
+                Some(token.child_token()),
+            )
+        }
+    };
+    let mut api_runner = new_api_runner(controller_cfg.clone());
 
-    // Keep reloads queued until the initial activation finishes.
-    {
+    // Keep reloads queued until the initial activation finishes. If some API
+    // servers failed to start, the next reload tries again.
+    let mut controller_incomplete = {
         let components = shared_components.read().unwrap().clone();
-        start_controller_and_activate(&api_runner, &components).await?;
-    }
+        !start_controller_and_activate(&api_runner, &components)
+            .await?
+            .is_empty()
+    };
 
     let cwd_clone = cwd.clone();
     let final_components = shared_components.clone();
 
     let reload_token = stop_token.child_token();
-    let reload_process = process.clone();
     let reload_task = tokio::spawn(async move {
         let mut current_controller_cfg = controller_cfg;
         // Listen for config reload signal and reload config. A reload under
@@ -494,7 +529,7 @@ pub async fn start(
             // components, whose TUN is suspended.
             if reload_token.is_cancelled() {
                 new_components.stop_listeners().await;
-                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                let _ = done.send(Err(Error::ShuttingDown));
                 break;
             }
             let activation = async {
@@ -529,21 +564,20 @@ pub async fn start(
                 #[cfg(feature = "tun")]
                 new_components.tun_runner.stop().await;
                 new_components.stop_listeners().await;
-                let _ = done.send(Err(Error::Operation("shutting down".into())));
+                let _ = done.send(Err(Error::ShuttingDown));
                 break;
             }
-            old_components.stop_listeners().await;
-            new_components.apply_runtime_settings().await;
-            new_components.start_listeners();
-            tokio::task::yield_now().await;
+            let mut failures =
+                new_components.replace_listeners(&old_components).await;
             new_components.events.clear_history();
-            let restart_controller = new_controller_cfg != current_controller_cfg;
+            let restart_controller = controller_incomplete
+                || new_controller_cfg != current_controller_cfg;
             if restart_controller {
                 // Drain requests authorized by the old controller policy
                 // before exposing the replacement runtime through shared state.
                 info!("controller config changed, restarting API server");
                 api_runner.shutdown();
-                let _ = api_runner.join().await;
+                api_runner.join().await;
             }
             *shared_components.write().unwrap() = new_components.clone();
             new_components
@@ -552,26 +586,50 @@ pub async fn start(
             old_components.events.revoke();
 
             if restart_controller {
-                let new_api_runner = Arc::new(app::api::ApiRunner::new(
-                    new_controller_cfg.clone(),
-                    log_tx.clone(),
-                    shared_components.clone(),
-                    global_state.clone(),
-                    reload_process.clone(),
-                    cwd_clone.to_string_lossy().to_string(),
-                    Some(reload_token.child_token()),
-                ));
-                new_api_runner.run_async();
-                api_runner = new_api_runner;
-                current_controller_cfg = new_controller_cfg;
+                api_runner = new_api_runner(new_controller_cfg.clone());
+                let api_failures = api_runner.start().await;
+                controller_incomplete = !api_failures.is_empty();
+                if !controller_incomplete || api_runner.is_serving() {
+                    // Not restored if only one server failed: the previous
+                    // settings may hold a secret that this config replaced.
+                    current_controller_cfg = new_controller_cfg;
+                    failures.extend(api_failures);
+                } else {
+                    // Without an API nothing could correct the config. Only
+                    // the addresses are restored: who has access follows the
+                    // new config, and is never wider than before if unset.
+                    warn!("restoring the previous controller addresses");
+                    let old = current_controller_cfg;
+                    current_controller_cfg = config::internal::config::Controller {
+                        external_controller: old.external_controller,
+                        external_controller_ipc: old.external_controller_ipc,
+                        secret: new_controller_cfg
+                            .secret
+                            .filter(|s| !s.is_empty())
+                            .or(old.secret),
+                        cors_allow_origins: new_controller_cfg
+                            .cors_allow_origins
+                            .or(old.cors_allow_origins.map(|_| Vec::new())),
+                        ..new_controller_cfg
+                    };
+                    failures.extend(api_failures);
+                    api_runner.shutdown();
+                    api_runner.join().await;
+                    api_runner = new_api_runner(current_controller_cfg.clone());
+                    failures.extend(api_runner.start().await);
+                }
             }
 
-            let _ = done.send(Ok(()));
+            let _ = done.send(if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::ListenersFailed(failures))
+            });
         }
         // Release the API listener before the process restarts or `start`
         // returns.
         api_runner.shutdown();
-        let _ = api_runner.join().await;
+        api_runner.join().await;
         Ok::<(), Error>(())
     });
 
@@ -599,13 +657,13 @@ pub async fn start(
         .await
         .is_err()
     {
-        let msg = format!("shutdown did not finish in {SHUTDOWN_TIMEOUT:?}");
-        error!("{msg}, exiting anyway");
+        let err = Error::ShutdownTimeout(SHUTDOWN_TIMEOUT);
+        error!("{err}, exiting anyway");
         // Clean-up goes on for as long as the runtime runs: a host process
         // that keeps it gets everything stopped once the stuck call returns.
         // Do not start another instance on top of it.
         tokio::spawn(stop);
-        return Err(Error::Operation(msg));
+        return Err(err);
     }
     // A shutdown asked for while cleaning up for a restart wins over it.
     if restarting && !shutdown_token.is_cancelled() {
@@ -619,16 +677,17 @@ pub async fn start(
 async fn start_controller_and_activate(
     api: &app::api::ApiRunner,
     components: &RuntimeComponents,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     // Recreating a Wintun adapter can exceed the service manager's
     // deadline for opening the controller pipe.
-    api.run_async();
+    // Failures are logged. The core works without an API.
+    let failures = api.start().await;
     if let Err(e) = components.activate().await {
         api.shutdown();
-        let _ = api.join().await;
+        api.join().await;
         return Err(e);
     }
-    Ok(())
+    Ok(failures)
 }
 
 /// How long shutting down may take before the process exits regardless. Only

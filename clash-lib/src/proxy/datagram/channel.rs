@@ -65,7 +65,12 @@ impl<T: Send + 'static, R: Send + 'static> ChannelDatagram<T, R> {
 
     /// Keeps `guard` alive until this datagram is dropped.
     #[cfg_attr(
-        not(any(feature = "naive", feature = "tailscale", feature = "wireguard")),
+        not(any(
+            feature = "naive",
+            feature = "shadowquic",
+            feature = "tailscale",
+            feature = "wireguard"
+        )),
         allow(dead_code)
     )]
     pub fn with_guard(mut self, guard: impl Any + Send + Sync) -> Self {
@@ -124,7 +129,10 @@ impl<T: Send + 'static, R> Sink<UdpPacket> for ChannelDatagram<T, R> {
         item: UdpPacket,
     ) -> Result<(), Self::Error> {
         if !std::mem::take(&mut self.reserved) {
-            return Err(io::Error::other("start_send called before poll_ready"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "start_send called before poll_ready",
+            ));
         }
         // Reject a close we can already observe. If the receiver drops after
         // this check, send_item can still return Ok using the reserved permit.

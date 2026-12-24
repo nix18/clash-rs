@@ -4,11 +4,10 @@ use crate::{
     app::remote_content_manager::{
         healthcheck::HealthCheck,
         providers::{
-            Provider, ProviderType, ProviderVehicleType, ThreadSafeProviderVehicle,
-            fetcher::Fetcher,
+            ParseError, Provider, ProviderInfo, ProviderType, ProviderVehicleType,
+            ThreadSafeProviderVehicle, fetcher::Fetcher,
         },
     },
-    common::errors::map_io_error,
     config::{internal::proxy::OutboundProxyProtocol, safe_paths::SafePaths, yaml},
     proxy::{
         AnyOutboundHandler, Plugins, reject,
@@ -16,7 +15,6 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use erased_serde::Serialize as ESerialize;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_yaml::Value;
@@ -36,7 +34,7 @@ type ProxyUpdater = Box<
         + 'static,
 >;
 type ProxyParser = Box<
-    dyn Fn(&[u8]) -> anyhow::Result<Vec<AnyOutboundHandler>> + Send + Sync + 'static,
+    dyn Fn(&[u8]) -> crate::Result<Vec<AnyOutboundHandler>> + Send + Sync + 'static,
 >;
 
 pub struct ProxySetProvider {
@@ -61,7 +59,7 @@ impl ProxySetProvider {
         registry: Option<OutboundHandlerRegistry>,
         cwd: Option<std::path::PathBuf>,
         plugins: Plugins,
-    ) -> anyhow::Result<Self> {
+    ) -> Self {
         let hc = Arc::new(hc);
 
         if hc.auto() {
@@ -116,15 +114,11 @@ impl ProxySetProvider {
 
         let n = name.clone();
         let parser: ProxyParser = Box::new(
-            move |input: &[u8]| -> anyhow::Result<Vec<AnyOutboundHandler>> {
-                let scheme: ProviderScheme = yaml::parse(input)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|value| Ok(serde_yaml::from_value(value)?))
-                    .map_err(|x| {
-                        Error::InvalidConfig(format!(
-                            "proxy provider parse error {n}: {x}"
-                        ))
-                    })?;
+            move |input: &[u8]| -> crate::Result<Vec<AnyOutboundHandler>> {
+                let value = yaml::parse(input)
+                    .map_err(|x| ParseError::new("proxy", &n, x))?;
+                let scheme: ProviderScheme = serde_yaml::from_value(value)
+                    .map_err(|x| ParseError::new("proxy", &n, x))?;
                 let proxies = scheme.proxies.ok_or_else(|| {
                     Error::InvalidConfig(format!("{n}: proxies is empty"))
                 })?;
@@ -134,30 +128,32 @@ impl ProxySetProvider {
                 let mut error = None;
                 let handlers: Vec<_> = proxies
                     .into_iter()
-                    .filter_map(|x| match OutboundProxyProtocol::try_from(x) {
-                        #[cfg(feature = "plugin")]
-                        Ok(OutboundProxyProtocol::Plugin(p))
-                            if !plugins.contains(&p.plugin) =>
-                        {
-                            warn!(
-                                provider = n.as_str(),
-                                "skipping proxy {} with unknown type `{}`",
-                                p.name,
-                                p.plugin
-                            );
-                            None
-                        }
-                        Ok(p) => Some(p),
-                        Err(e) => {
-                            warn!(
-                                provider = n.as_str(),
-                                "skipping proxy due to parse error: {e}"
-                            );
-                            None
+                    .filter_map(|x| {
+                        match OutboundProxyProtocol::from_provider(x, &n) {
+                            #[cfg(feature = "plugin")]
+                            Ok(OutboundProxyProtocol::Plugin(p))
+                                if !plugins.contains(&p.plugin) =>
+                            {
+                                warn!(
+                                    provider = n.as_str(),
+                                    "skipping proxy {} with unknown type `{}`",
+                                    p.name,
+                                    p.plugin
+                                );
+                                None
+                            }
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                warn!(
+                                    provider = n.as_str(),
+                                    "skipping proxy due to parse error: {e}"
+                                );
+                                None
+                            }
                         }
                     })
                     .map(|mut x| {
-                        let name = x.name().to_owned();
+                        let name = x.name().clone();
                         let build = || {
                             if let Some(root) = policy {
                                 root.outbound(&mut x)?;
@@ -181,18 +177,16 @@ impl ProxySetProvider {
                                     "proxy {name} rejects all traffic: {e}"
                                 );
                                 error = Some(e);
-                                Arc::new(reject::Handler::new(&name))
+                                Arc::new(reject::Handler::new(name))
                             }
                         }
                     })
                     .collect();
                 // Keep the previous proxies if none of the new ones work.
                 if !usable && listed {
-                    return Err(error
-                        .unwrap_or_else(|| {
-                            Error::InvalidConfig(format!("{n}: no usable proxy"))
-                        })
-                        .into());
+                    return Err(error.unwrap_or_else(|| {
+                        Error::InvalidConfig(format!("{n}: no usable proxy"))
+                    }));
                 }
                 Ok(handlers)
             },
@@ -202,7 +196,7 @@ impl ProxySetProvider {
         // stops this configuration's ProxyHealth.
         let fetcher = Fetcher::new(name, interval, vehicle, parser, Some(updater))
             .with_cancel_token(hc.cancel_token());
-        Ok(Self { fetcher, hc, inner })
+        Self { fetcher, hc, inner }
     }
 }
 
@@ -221,31 +215,20 @@ impl Provider for ProxySetProvider {
     }
 
     async fn initialize(&self) -> std::io::Result<()> {
-        self.fetcher.start().await.map_err(map_io_error)
+        Ok(self.fetcher.start().await?)
     }
 
     async fn update(&self) -> std::io::Result<()> {
-        let changed = self.fetcher.update().await.map_err(map_io_error)?;
+        let changed = self.fetcher.update().await?;
         debug!("{} updated, changed? {}", self.name(), changed);
         Ok(())
     }
 
-    async fn as_map(&self) -> HashMap<String, Box<dyn ESerialize + Send>> {
-        let mut m: HashMap<String, Box<dyn ESerialize + Send>> = HashMap::new();
-
-        m.insert("name".to_owned(), Box::new(self.name().to_string()));
-        m.insert("type".to_owned(), Box::new(self.typ().to_string()));
-        m.insert(
-            "vehicleType".to_owned(),
-            Box::new(self.vehicle_type().to_string()),
-        );
-
-        m.insert(
-            "updatedAt".to_owned(),
-            Box::new(self.fetcher.updated_at().await),
-        );
-
-        m
+    async fn info(&self) -> ProviderInfo {
+        ProviderInfo {
+            updated_at: Some(self.fetcher.updated_at().await),
+            ..ProviderInfo::new(self)
+        }
     }
 }
 
@@ -343,8 +326,7 @@ mod tests {
             None,
             Some(dir.path().into()),
             Default::default(),
-        )
-        .unwrap();
+        );
 
         let proxies = provider.fetcher.initial().await.unwrap();
         assert_eq!(proxies.len(), 1);
@@ -405,11 +387,12 @@ mod tests {
                 None,
                 None,
                 Default::default(),
-            )?;
+            );
             let loaded = provider.fetcher.initial().await.ok().map(|proxies| {
                 proxies
                     .iter()
                     .map(|p| {
+                        assert_eq!(p.identity().provider.as_deref(), Some("test"));
                         let rejects = matches!(p.proto(), OutboundType::Reject);
                         (p.name().to_owned(), rejects)
                     })
@@ -464,8 +447,7 @@ proxies:
             None,
             None,
             Default::default(),
-        )
-        .unwrap();
+        );
 
         assert_eq!(provider.proxies().await.len(), 0);
 

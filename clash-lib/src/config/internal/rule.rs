@@ -1,4 +1,4 @@
-use crate::{Error, common::domain_name::normalize_domain};
+use crate::{Error, common::domain_name::normalize_domain, config::utils::warn};
 use std::{fmt::Display, str::FromStr};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,6 +176,25 @@ pub(crate) fn split_rule_tokens(line: &str) -> Vec<&str> {
     }
     tokens.push(line[start..].trim());
     tokens
+}
+
+/// Split trailing rule options (`no-resolve`, `interface=...`) off a rule
+/// body such as `cncidr,no-resolve`. Only recognized options are split off, so
+/// payloads that contain commas (e.g. `DOMAIN-REGEX,^a{1,3}$`) are kept whole.
+pub(crate) fn split_rule_options(rest: &str) -> (&str, Vec<&str>) {
+    let mut payload = rest;
+    let mut params = Vec::new();
+    while let Some((head, last)) = payload.rsplit_once(',') {
+        let last = last.trim();
+        if last == "no-resolve" || last.starts_with("interface=") {
+            params.push(last);
+            payload = head;
+        } else {
+            break;
+        }
+    }
+    params.reverse();
+    (payload.trim(), params)
 }
 
 /// Inspect leaf types without constructing matchers or loading rule providers.
@@ -368,14 +387,7 @@ impl RuleType {
     ) -> Result<Self, Error> {
         let rule = Self::from_parts(proto, payload, target, params)?;
         for warning in rule.process_path_warnings() {
-            // Initial CLI parsing runs before logging is configured.
-            if tracing::dispatcher::get_default(|d| {
-                d.is::<tracing::subscriber::NoSubscriber>()
-            }) {
-                eprintln!("warning: {warning}");
-            } else {
-                tracing::warn!("{warning}");
-            }
+            warn(&warning);
         }
         Ok(rule)
     }
@@ -573,9 +585,19 @@ impl TryFrom<String> for RuleType {
     type Error = crate::Error;
 
     fn try_from(line: String) -> Result<Self, Self::Error> {
-        let parts = split_rule_tokens(&line);
+        let invalid = || Error::InvalidConfig(format!("invalid rule line: {line}"));
 
-        match parts.as_slice() {
+        // A regex may hold commas and unbalanced parentheses.
+        if let Some((proto @ "DOMAIN-REGEX", rest)) = line
+            .split_once(',')
+            .map(|(proto, rest)| (proto.trim(), rest))
+        {
+            let (rest, params) = split_rule_options(rest);
+            let (regex, target) = rest.rsplit_once(',').ok_or_else(invalid)?;
+            return RuleType::new(proto, regex.trim(), target.trim(), Some(params));
+        }
+
+        match split_rule_tokens(&line).as_slice() {
             [proto, target] => RuleType::new(proto, "", target, None),
             ["MATCH", target, params @ ..] => {
                 RuleType::new("MATCH", "", target, Some(params.to_vec()))
@@ -584,7 +606,7 @@ impl TryFrom<String> for RuleType {
             [proto, payload, target, params @ ..] => {
                 RuleType::new(proto, payload, target, Some(params.to_vec()))
             }
-            _ => Err(Error::InvalidConfig(format!("invalid rule line: {line}"))),
+            _ => Err(invalid()),
         }
     }
 }
@@ -657,6 +679,32 @@ mod tests {
         );
         let reparsed = RuleType::try_from(rule.preview_line().to_owned())?;
         assert_eq!(reparsed.preview_line(), rule.preview_line());
+        Ok(())
+    }
+
+    #[test]
+    fn a_regex_keeps_its_commas_and_parentheses() -> Result<(), Error> {
+        for (line, regex, interface) in [
+            (
+                r"DOMAIN-REGEX,^a{1,3}\.test$,PROXY",
+                r"^a{1,3}\.test$",
+                None,
+            ),
+            (
+                "DOMAIN-REGEX, ^[^(]+$ , PROXY,interface=en0",
+                "^[^(]+$",
+                Some("en0"),
+            ),
+        ] {
+            let rule: RuleType = line.parse()?;
+            assert!(matches!(
+                rule.kind(),
+                RuleKind::DomainRegex { regex: r, target }
+                    if r.as_str() == regex && target == "PROXY"
+            ));
+            assert_eq!(rule.interface(), interface);
+        }
+        assert!("DOMAIN-REGEX,^a$".parse::<RuleType>().is_err());
         Ok(())
     }
 

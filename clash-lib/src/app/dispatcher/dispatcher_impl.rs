@@ -13,6 +13,7 @@ use crate::{
     },
     proxy::{
         AnyDatagram, AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType,
+        ProxyError,
         datagram::{UdpPacket, is_sink_closed},
         utils::ToCanonical,
     },
@@ -88,7 +89,11 @@ impl Debug for Dispatcher {
 }
 
 impl Dispatcher {
-    pub(crate) fn record_failed_connection(&self, sess: &Session, error: &str) {
+    pub(crate) fn record_failed_connection(
+        &self,
+        sess: &Session,
+        error: &(dyn std::error::Error + 'static),
+    ) {
         self.manager.record_failed_connection(sess, error);
     }
 
@@ -153,9 +158,7 @@ impl Dispatcher {
             None,
         )
         .await
-        .ok_or_else(|| {
-            std::io::Error::other("no outbound for internal connection")
-        })?;
+        .ok_or(crate::common::errors::ProxyError::NoOutbound)?;
         handler.connect_stream(&sess, self.resolver.clone()).await
     }
 
@@ -180,22 +183,19 @@ impl Dispatcher {
             match reverse_lookup(&self.resolver, &sess.destination).await {
                 Some(dest) => dest,
                 None => {
-                    sess.connect_diagnostics.record(
+                    let err = ProxyError::TargetResolution;
+                    sess.connect_diagnostics.record_failure(
                         ConnectStageName::TargetResolution,
                         diagnostic_started,
-                        &Err(std::io::Error::other("target resolution failed")),
+                        &err,
                     );
-                    self.manager
-                        .record_failed_connection(&sess, "target resolution failed");
+                    self.manager.record_failed_connection(&sess, &err);
                     debug!("failed to resolve destination {}", sess);
                     return;
                 }
             };
-        sess.connect_diagnostics.record(
-            ConnectStageName::TargetResolution,
-            diagnostic_started,
-            &Ok(()),
-        );
+        sess.connect_diagnostics
+            .record_success(ConnectStageName::TargetResolution, diagnostic_started);
 
         sess.destination = dest.clone();
 
@@ -211,23 +211,20 @@ impl Dispatcher {
         )
         .await
         else {
-            sess.connect_diagnostics.record(
+            let err = ProxyError::NoOutbound;
+            sess.connect_diagnostics.record_failure(
                 ConnectStageName::RouteSelection,
                 routing_started,
-                &Err(std::io::Error::other("no outbound selected")),
+                &err,
             );
-            self.manager
-                .record_failed_connection(&sess, "no outbound selected");
+            self.manager.record_failed_connection(&sess, &err);
             return;
         };
-        sess.connect_diagnostics.record(
-            ConnectStageName::RouteSelection,
-            routing_started,
-            &Ok(()),
-        );
+        sess.connect_diagnostics
+            .record_success(ConnectStageName::RouteSelection, routing_started);
 
         sess.quality_run = self.manager.proxy_quality().run();
-        sess.record_proxy_attempt(handler.as_ref(), None);
+        sess.record_proxy_attempt(handler.as_ref());
         let outbound_started = std::time::Instant::now();
         let connect_result = handler
             .connect_stream(&sess, self.resolver.clone())
@@ -236,10 +233,7 @@ impl Dispatcher {
         sess.connect_diagnostics.record(
             ConnectStageName::OutboundConnect,
             outbound_started,
-            &connect_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| std::io::Error::other(err.to_string())),
+            &connect_result,
         );
         match connect_result {
             Ok(rhs) => {
@@ -334,9 +328,7 @@ impl Dispatcher {
                     "failed to establish remote connection {}, error: {}",
                     sess, err
                 );
-                let failure = self
-                    .manager
-                    .record_failed_connection(&sess, err.to_string());
+                let failure = self.manager.record_failed_connection(&sess, &err);
                 self.dial_failures.record(
                     &sess,
                     &outbound_name,
@@ -511,13 +503,11 @@ impl Dispatcher {
                 // another domain while a flow is cached.
                 let Some(dest) = reverse_lookup(&resolver, &packet.dst_addr).await
                 else {
-                    let resolution_error = std::io::Error::other(
-                        "datagram destination resolution failed",
-                    );
-                    diagnostics.record(
+                    let resolution_error = ProxyError::TargetResolution;
+                    diagnostics.record_failure(
                         ConnectStageName::DestinationResolution,
                         resolution_started,
-                        &Err(std::io::Error::other(resolution_error.to_string())),
+                        &resolution_error,
                     );
                     if failed_destinations.len() < 128
                         && failed_destinations.insert(packet.dst_addr.clone())
@@ -529,16 +519,15 @@ impl Dispatcher {
                         failed_session.connect_diagnostics = diagnostics;
                         manager.record_failed_connection(
                             &failed_session,
-                            resolution_error.to_string(),
+                            &resolution_error,
                         );
                     }
                     debug!("failed to resolve destination {}", packet.dst_addr);
                     continue;
                 };
-                diagnostics.record(
+                diagnostics.record_success(
                     ConnectStageName::DestinationResolution,
                     resolution_started,
-                    &Ok(()),
                 );
                 if let Some(route) = routes.get(&key, mode, &dest) {
                     send(route, packet).await;
@@ -642,9 +631,10 @@ pub(crate) async fn route_session<'a>(
             ),
         }
     }
-    // Sessions from the proxy listeners carry no interface: in TUN mode
-    // their outbound traffic would otherwise enter the TUN again.
-    if sess.iface.is_none() {
+    // A TUN generation owns its binding, including an unbound snapshot.
+    // The shared default can still belong to the previous runtime during
+    // reload.
+    if sess.iface.is_none() && sess.typ != crate::session::Type::Tun {
         sess.iface = default_interface.read().await.clone();
     }
     let outbound_name = outbound_name.to_string();
@@ -676,9 +666,7 @@ pub(crate) async fn outbound_handler(
 
 /// `handler` and the members selected below it. Ends at a plain outbound or at
 /// a group that picks its member on connect.
-pub(crate) async fn active_chain(
-    handler: &AnyOutboundHandler,
-) -> Vec<AnyOutboundHandler> {
+async fn active_chain(handler: &AnyOutboundHandler) -> Vec<AnyOutboundHandler> {
     let mut chain = vec![];
     let mut next = Some(handler.clone());
     while let Some(handler) = next {
@@ -787,11 +775,8 @@ async fn route_udp_flow(
     let route_started = std::time::Instant::now();
     let (outbound_name, rule) =
         route_session(&mut sess, mode, router, default_interface, proxy).await;
-    sess.connect_diagnostics.record(
-        ConnectStageName::RouteSelection,
-        route_started,
-        &Ok(()),
-    );
+    sess.connect_diagnostics
+        .record_success(ConnectStageName::RouteSelection, route_started);
     let rule = rule.and_then(|rule| router.rule_index(rule));
     let route = CachedRoute {
         mode,
@@ -820,22 +805,19 @@ async fn connect_udp_association(
 ) {
     debug!("building {} outbound datagram connecting", sess);
     sess.quality_run = manager.proxy_quality().run();
-    sess.record_proxy_attempt(handler.as_ref(), None);
+    sess.record_proxy_attempt(handler.as_ref());
     let association_started = std::time::Instant::now();
     let association_result = handler.connect_datagram(&sess, resolver).await;
     sess.connect_diagnostics.record(
         ConnectStageName::UdpAssociation,
         association_started,
-        &association_result
-            .as_ref()
-            .map(|_| ())
-            .map_err(|err| std::io::Error::other(err.to_string())),
+        &association_result,
     );
     let outbound = match association_result {
         Ok(v) => v,
         Err(err) => {
             error!("failed to connect outbound: {}", err);
-            let failure = manager.record_failed_connection(&sess, err.to_string());
+            let failure = manager.record_failed_connection(&sess, &err);
             let rule = rule
                 .as_ref()
                 .and_then(|(router, index)| router.rule_at(*index));
@@ -1643,8 +1625,8 @@ mod tests {
                 crate::proxy::datagram::ChannelDatagram::new(outgoing, incoming);
             let mut handler = crate::proxy::mocks::MockDummyOutboundHandler::new();
             handler
-                .expect_name()
-                .return_const("test outbound".to_owned());
+                .expect_identity()
+                .return_const("test outbound".into());
             handler
                 .expect_proto()
                 .return_const(crate::proxy::OutboundType::Direct);
@@ -1889,7 +1871,7 @@ mod tests {
         let direct = outbound("direct");
         let vmess: AnyOutboundHandler =
             Arc::new(vmess::Handler::new(vmess::HandlerOptions {
-                name: "vmess".to_owned(),
+                name: "vmess".into(),
                 common_opts: Default::default(),
                 server: "a.test".to_owned(),
                 port: 1,
@@ -1902,7 +1884,7 @@ mod tests {
             }));
         let trojan: AnyOutboundHandler =
             Arc::new(trojan::Handler::new(trojan::HandlerOptions {
-                name: "trojan".to_owned(),
+                name: "trojan".into(),
                 common_opts: Default::default(),
                 server: "a.test".to_owned(),
                 port: 1,
@@ -1929,7 +1911,7 @@ mod tests {
             let provider = Arc::new(provider);
             let balance: AnyOutboundHandler = Arc::new(loadbalance::Handler::new(
                 Group {
-                    name: "balance".to_owned(),
+                    name: "balance".into(),
                     providers: vec![provider.clone()],
                     ..Default::default()
                 },
@@ -1954,7 +1936,7 @@ mod tests {
             Arc::new(
                 selector::Handler::new(
                     Group {
-                        name: name.to_owned(),
+                        name: name.into(),
                         providers: vec![provider(members)],
                         ..Default::default()
                     },

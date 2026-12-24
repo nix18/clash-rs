@@ -378,6 +378,19 @@ pub struct RuleEntry {
     preview_line: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+pub struct RuleInfo {
+    #[serde(rename = "type")]
+    typ: String,
+    payload: String,
+    proxy: String,
+    size: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interface: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
+}
+
 impl RuleEntry {
     pub fn matcher(&self) -> &dyn RuleMatcher {
         self.matcher.as_ref()
@@ -387,17 +400,16 @@ impl RuleEntry {
         self.interface.as_deref()
     }
 
-    pub fn as_map(
-        &self,
-    ) -> HashMap<String, Box<dyn erased_serde::Serialize + Send>> {
-        let mut map = self.matcher.as_map();
-        if let Some(interface) = &self.interface {
-            map.insert("interface".to_string(), Box::new(interface.clone()));
+    /// Describes the rule in API responses.
+    pub fn info(&self) -> RuleInfo {
+        RuleInfo {
+            typ: self.matcher.type_name().to_owned(),
+            payload: self.matcher.payload(),
+            proxy: self.matcher.target().to_owned(),
+            size: self.matcher.size(),
+            interface: self.interface.clone(),
+            preview: self.preview_line.clone(),
         }
-        if let Some(preview_line) = &self.preview_line {
-            map.insert("preview".to_string(), Box::new(preview_line.clone()));
-        }
-        map
     }
 }
 
@@ -585,8 +597,6 @@ pub fn map_rule_type(
 mod tests {
     use std::sync::Arc;
 
-    use anyhow::Ok;
-
     use crate::{
         app::{
             dns::{MockClashResolver, SystemResolver},
@@ -627,7 +637,7 @@ mod tests {
             .await?;
         assert_eq!(target, "REJECT");
         let rule = rule.ok_or_else(|| anyhow::anyhow!("missing matching rule"))?;
-        let metadata = serde_json::to_value(rule.as_map())?;
+        let metadata = serde_json::to_value(rule.info())?;
         assert_eq!(metadata["preview"], specific);
 
         let mut tcp = make_session(Network::Tcp);
@@ -664,30 +674,41 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_rule_set_should_resolve_ip() -> anyhow::Result<()> {
+    #[tokio::test]
+    async fn test_rule_set_should_resolve_ip() -> anyhow::Result<()> {
         use crate::{
-            app::remote_content_manager::providers::rule_provider::{
-                RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+            app::remote_content_manager::providers::{
+                Provider,
+                rule_provider::{
+                    RuleProviderImpl, RuleProviderOptions, ThreadSafeRuleProvider,
+                },
             },
             config::def::{RuleSetBehavior, RuleSetFormat},
         };
         use std::collections::HashMap;
 
         let mut registry: HashMap<String, ThreadSafeRuleProvider> = HashMap::new();
-        for (name, behavior) in [
-            ("cidr", RuleSetBehavior::Ipcidr),
-            ("classical", RuleSetBehavior::Classical),
-            ("domains", RuleSetBehavior::Domain),
+        for (name, behavior, rules) in [
+            ("cidr", RuleSetBehavior::Ipcidr, vec![]),
+            (
+                "classical",
+                RuleSetBehavior::Classical,
+                vec!["DOMAIN,a.test", "IP-CIDR,10.0.0.0/8"],
+            ),
+            (
+                "classical-domains",
+                RuleSetBehavior::Classical,
+                vec!["DOMAIN,a.test", "IP-CIDR,10.0.0.0/8,no-resolve"],
+            ),
+            ("domains", RuleSetBehavior::Domain, vec![]),
         ] {
-            registry.insert(
-                name.to_owned(),
-                Arc::new(RuleProviderImpl::new(RuleProviderOptions {
-                    format: RuleSetFormat::Text,
-                    inline_rules: Some(vec![]),
-                    ..RuleProviderOptions::for_test(name, behavior)
-                })),
-            );
+            let provider = RuleProviderImpl::new(RuleProviderOptions {
+                format: RuleSetFormat::Text,
+                inline_rules: Some(rules.into_iter().map(str::to_owned).collect()),
+                ..RuleProviderOptions::for_test(name, behavior)
+            });
+            provider.initialize().await?;
+            registry.insert(name.to_owned(), Arc::new(provider));
         }
 
         let should_resolve = |line: &str| {
@@ -704,6 +725,7 @@ mod tests {
         assert!(!should_resolve("RULE-SET,cidr,DIRECT,no-resolve")?);
         assert!(should_resolve("RULE-SET,classical,DIRECT")?);
         assert!(!should_resolve("RULE-SET,classical,DIRECT,no-resolve")?);
+        assert!(!should_resolve("RULE-SET,classical-domains,DIRECT")?);
         assert!(!should_resolve("RULE-SET,domains,DIRECT")?);
         Ok(())
     }
@@ -912,7 +934,7 @@ mod tests {
         resolver
             .expect_resolve()
             .times(1)
-            .returning(|_, _| Err(anyhow::anyhow!("dns down")));
+            .returning(|_, _| Err(crate::app::dns::DnsError::NoNameserver));
 
         let router = super::Router::new(
             [

@@ -1,7 +1,6 @@
-use std::{borrow::Cow, collections::HashMap, io, sync::Arc, time::Duration};
+use std::{borrow::Cow, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 
 /// Read buffer in front of the SSH transport.
 const SSH_READ_BUFFER: usize = 256 * 1024;
@@ -26,23 +25,23 @@ use russh::{
 
 use crate::{
     app::dns::ThreadSafeDNSResolver,
-    common::errors::new_io_error,
+    common::errors::ProxyError,
     impl_default_connector,
     proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 use super::{
     ConnectorType, DialWithConnector, HandlerCommonOptions, OutboundHandler,
-    OutboundType, PlainProxyAPIResponse,
-    utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+    OutboundType, PlainProxyAPIResponse, ProxyInfo,
+    utils::{DirectConnector, RemoteConnector},
 };
 
 impl crate::proxy::ProxyStream for ChannelStream<Msg> {}
 
 #[derive(Debug)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -163,7 +162,7 @@ fn has_hardware_aes() -> bool {
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -193,10 +192,7 @@ impl OutboundHandler for Handler {
         self.connect_stream_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -272,12 +268,7 @@ impl OutboundHandler for Handler {
         let session =
             match tokio::time::timeout(SSH_HANDSHAKE_TIMEOUT, handshake).await {
                 Ok(session) => session?,
-                Err(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "ssh handshake timed out",
-                    ));
-                }
+                Err(_) => return Err(ProxyError::Timeout("ssh handshake").into()),
             };
         // Authenticated: dropping the session handle now ends its task.
         close_guard.disarm();
@@ -293,15 +284,9 @@ impl OutboundHandler for Handler {
             ),
         )
         .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "ssh channel open timed out")
-        })?
+        .map_err(|_| ProxyError::Timeout("ssh channel open"))?
         .map_err(io::Error::other)?;
-        Ok(Connected::via(
-            Box::new(channel.into_stream()),
-            self.name(),
-            chain,
-        ))
+        Ok(Connected::via(Box::new(channel.into_stream()), self, chain))
     }
 
     /// connect to remote target via UDP
@@ -310,7 +295,7 @@ impl OutboundHandler for Handler {
         _sess: &Session,
         _resolver: ThreadSafeDNSResolver,
     ) -> std::io::Result<ConnectedDatagram> {
-        Err(new_io_error("ssh udp is not implemented yet"))
+        Err(ProxyError::Unsupported("UDP over SSH".into()).into())
     }
 
     fn try_as_plain_handler(&self) -> Option<&dyn PlainProxyAPIResponse> {
@@ -318,23 +303,16 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        m.insert(
-            "username".to_owned(),
-            Box::new(self.opts.username.clone()) as _,
-        );
-        if self.opts.password.is_some() {
-            m.insert("password".to_owned(), Box::new(true) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            username: Some(self.opts.username.clone()),
+            password: self.opts.password.is_some().then_some(true),
+            private_key: self.opts.private_key.is_some().then_some(true),
+            ..Default::default()
         }
-        if self.opts.private_key.is_some() {
-            m.insert("private-key".to_owned(), Box::new(true) as _);
-        }
-        m
     }
 }
 
@@ -342,15 +320,14 @@ async fn auth0(
     client: &mut Handle<Client>,
     opts: &HandlerOptions,
 ) -> io::Result<()> {
-    let res = auth::authenticate(client, opts).await;
-
-    match res {
-        Ok(_) => Ok(()),
-        Err(e) => {
+    // The russh error stays inside: it tells auth failures from I/O ones.
+    auth::authenticate(client, opts)
+        .await
+        .map(drop)
+        .map_err(|e| {
             tracing::error!("ssh auth failed: {:?}", e);
-            Err(new_io_error("ssh auth failed"))
-        }
-    }
+            io::Error::other(e)
+        })
 }
 
 #[cfg(test)]
@@ -588,7 +565,7 @@ mod tests {
         };
 
         let opts = HandlerOptions {
-            name: "test-ssh".to_owned(),
+            name: "test-ssh".into(),
             common_opts: Default::default(),
             server: container.container_ip().unwrap_or(LOCAL_ADDR.to_owned()),
             port: 2222,

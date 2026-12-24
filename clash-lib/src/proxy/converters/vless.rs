@@ -74,6 +74,7 @@ impl TryFrom<&OutboundVless> for Handler {
                 skip_cert_verify,
                 tls_cert: s.tls_cert.clone(),
                 tls_key: s.tls_key.clone(),
+                fingerprint: s.fingerprint.clone(),
                 client_fingerprint,
                 ..network.tls_options(&s.common_opts)
             })?))
@@ -108,7 +109,7 @@ mod tests {
         // Test that network: tcp is accepted and results in successful parsing
         let config = OutboundVless {
             common_opts: CommonConfigOptions {
-                name: "test-tcp".to_string(),
+                name: "test-tcp".into(),
                 server: "example.com".to_string(),
                 port: 443,
                 ..Default::default()
@@ -138,7 +139,7 @@ mod tests {
         // Test that omitting network field also results in successful parsing
         let config = OutboundVless {
             common_opts: CommonConfigOptions {
-                name: "test-none".to_string(),
+                name: "test-none".into(),
                 server: "example.com".to_string(),
                 port: 443,
                 ..Default::default()
@@ -167,7 +168,7 @@ mod tests {
         // Test that invalid network types are rejected
         let config = OutboundVless {
             common_opts: CommonConfigOptions {
-                name: "test-invalid".to_string(),
+                name: "test-invalid".into(),
                 server: "example.com".to_string(),
                 port: 443,
                 ..Default::default()
@@ -202,7 +203,7 @@ mod tests {
         use crate::config::internal::proxy::XhttpOpt;
         let config = OutboundVless {
             common_opts: CommonConfigOptions {
-                name: "test-xhttp".to_string(),
+                name: "test-xhttp".into(),
                 server: "example.com".to_string(),
                 port: 443,
                 ..Default::default()

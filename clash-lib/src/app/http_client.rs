@@ -4,14 +4,16 @@ use crate::{
         outbound::manager::ThreadSafeOutboundManager,
     },
     common::{
-        domain_name::normalize_domain, errors::map_io_error,
-        http::DEFAULT_USER_AGENT, tls::GLOBAL_ROOT_STORE,
+        domain_name::normalize_domain, http::DEFAULT_USER_AGENT,
+        tls::GLOBAL_ROOT_STORE,
     },
     config::internal::proxy::PROXY_DIRECT,
-    proxy::{AnyOutboundHandler, AnyStream, direct, utils::OutboundHandlerRegistry},
+    proxy::{
+        AnyOutboundHandler, AnyStream,
+        utils::{OutboundHandlerRegistry, find_outbound},
+    },
     session::{Session, SocksAddr},
 };
-use anyhow::Context as _;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use http::{HeaderMap, HeaderValue, header};
@@ -28,6 +30,78 @@ use tokio::sync::RwLock;
 use tracing::{debug, trace, warn};
 
 const MAX_REDIRECTS: usize = 10;
+
+/// Why a download failed.
+#[derive(Debug, thiserror::Error)]
+pub enum HttpError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Timeout(#[from] tokio::time::error::Elapsed),
+    #[error(transparent)]
+    Url(#[from] url::ParseError),
+    #[error(transparent)]
+    Request(#[from] http::Error),
+    #[error("uri must have a host: {0}")]
+    MissingHost(Box<http::Uri>),
+    #[error("unsupported scheme: {0}")]
+    UnsupportedScheme(String),
+    #[error(transparent)]
+    InvalidHost(#[from] http::header::InvalidHeaderValue),
+    #[error(transparent)]
+    InvalidServerName(#[from] rustls::pki_types::InvalidDnsNameError),
+    #[error("outbound '{0}' not found")]
+    OutboundNotFound(String),
+    #[error("HTTP handshake failed: {}", with_causes(.0))]
+    Handshake(#[source] hyper::Error),
+    #[error("HTTP request failed: {}", with_causes(.0))]
+    Send(#[source] hyper::Error),
+    #[error("{}", with_causes(.0))]
+    Body(#[source] hyper::Error),
+    #[error("{0} without a location")]
+    MissingLocation(http::StatusCode),
+    #[error(transparent)]
+    InvalidLocation(#[from] http::header::ToStrError),
+    #[error("too many redirects")]
+    TooManyRedirects,
+    #[error("redirected from HTTPS to {0}")]
+    InsecureRedirect(String),
+    #[error("unexpected status {0}")]
+    Status(http::StatusCode),
+}
+
+/// `hyper::Error` leaves its cause, such as a refused connection, out of its
+/// message.
+fn with_causes(err: &hyper::Error) -> String {
+    std::iter::successors(Some(err as &dyn std::error::Error), |err| err.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+impl From<HttpError> for io::Error {
+    fn from(err: HttpError) -> Self {
+        let kind = match &err {
+            HttpError::Io(e) => e.kind(),
+            HttpError::Timeout(_) => io::ErrorKind::TimedOut,
+            HttpError::Url(_)
+            | HttpError::Request(_)
+            | HttpError::MissingHost(_)
+            | HttpError::UnsupportedScheme(_)
+            | HttpError::InvalidHost(_)
+            | HttpError::InvalidServerName(_) => io::ErrorKind::InvalidInput,
+            HttpError::OutboundNotFound(_) => io::ErrorKind::NotFound,
+            _ => io::ErrorKind::Other,
+        };
+        match err {
+            HttpError::Io(e) => e,
+            err => io::Error::new(kind, err),
+        }
+    }
+}
+
+/// Largest body of a download. Some callers keep it in memory.
+const MAX_DOWNLOAD: usize = 256 << 20;
 
 #[derive(Clone, Debug)]
 struct ClashHTTPClientExt {
@@ -95,7 +169,7 @@ impl HttpClient {
         &self,
         sess: Session,
         outbound_name: Option<&str>,
-    ) -> io::Result<AnyStream> {
+    ) -> Result<AnyStream, HttpError> {
         let outbound = match &self.routing {
             HttpRouting::GeoData {
                 outbounds,
@@ -107,30 +181,21 @@ impl HttpClient {
                     return Ok(dispatcher.connect_internal(sess).await?.io);
                 }
                 let name = outbound_name.unwrap_or(PROXY_DIRECT);
-                outbounds.get_outbound(name).await.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("outbound '{name}' not found"),
-                    )
-                })?
+                outbounds
+                    .get_outbound(name)
+                    .await
+                    .ok_or_else(|| HttpError::OutboundNotFound(name.to_owned()))?
             }
-            HttpRouting::Bootstrap(registry) => match (registry, outbound_name) {
-                (_, None) | (_, Some(PROXY_DIRECT)) => {
-                    Arc::new(direct::Handler::new(PROXY_DIRECT))
-                }
-                (registry, Some(name)) => {
-                    let found = match registry.as_ref().and_then(Weak::upgrade) {
-                        Some(registry) => registry.read().await.get(name).cloned(),
-                        None => None,
-                    };
-                    found.ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::NotFound,
-                            format!("outbound '{name}' not found"),
-                        )
-                    })?
-                }
-            },
+            HttpRouting::Bootstrap(registry) => {
+                let registry = registry
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .unwrap_or_default();
+                let name = outbound_name.unwrap_or(PROXY_DIRECT);
+                find_outbound(&registry, name)
+                    .await
+                    .map_err(|_| HttpError::OutboundNotFound(name.to_owned()))?
+            }
         };
         trace!(outbound = %outbound.name(), "using outbound");
         outbound
@@ -140,12 +205,13 @@ impl HttpClient {
                 warn!(outbound = outbound.name(), err = ?e, "download via proxy");
             })
             .map(|stream| stream.io)
+            .map_err(HttpError::from)
     }
 
     pub async fn request<T>(
         &self,
         mut req: http::Request<T>,
-    ) -> Result<http::Response<hyper::body::Incoming>, std::io::Error>
+    ) -> Result<http::Response<hyper::body::Incoming>, HttpError>
     where
         T: hyper::body::Body + Send + 'static,
         <T as hyper::body::Body>::Data: Send,
@@ -153,21 +219,13 @@ impl HttpClient {
     {
         let uri = req.uri().clone();
 
-        let host = uri.host().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("uri must have a host: {uri}"),
-            )
-        })?;
+        let host = uri
+            .host()
+            .ok_or_else(|| HttpError::MissingHost(Box::new(uri.clone())))?;
         let tls = match uri.scheme_str() {
             None | Some("http") => false,
             Some("https") => true,
-            Some(s) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("unsupported scheme: {s}"),
-                ));
-            }
+            Some(s) => return Err(HttpError::UnsupportedScheme(s.to_owned())),
         };
         let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
 
@@ -176,12 +234,7 @@ impl HttpClient {
                 Some(port) => format!("{host}:{port}"),
                 None => host.to_owned(),
             };
-            req.headers_mut().insert(
-                http::header::HOST,
-                value
-                    .parse()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
-            );
+            req.headers_mut().insert(http::header::HOST, value.parse()?);
         }
         // Only a request to a proxy names the whole URL.
         if let Some(target) = uri.path_and_query() {
@@ -208,10 +261,7 @@ impl HttpClient {
                 .await??;
 
         let stream: AnyStream = if tls {
-            let server_name = host
-                .to_owned()
-                .try_into()
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let server_name = host.to_owned().try_into()?;
             let connector =
                 tokio_rustls::TlsConnector::from(self.tls_config.clone());
             Box::new(
@@ -228,29 +278,26 @@ impl HttpClient {
         let (mut sender, conn) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream))
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(HttpError::Handshake)?;
         tokio::task::spawn(async move {
             if let Err(err) = conn.await {
                 warn!("HTTP connection error: {}", err);
             }
         });
 
-        sender
-            .send_request(req)
-            .await
-            .map_err(|e| io::Error::other(format!("HTTP request failed: {e}")))
+        sender.send_request(req).await.map_err(HttpError::Send)
     }
 
     /// Downloads `url`, following redirects. `#_clash_outbound=<name>` in the
     /// URL picks the outbound. `headers` are sent to the origin of `url` only,
     /// as they may hold credentials.
     ///
-    /// Fails on an error status and on a body that stalls.
+    /// Fails on an error status and on a body that stalls or is too large.
     pub async fn get(
         &self,
         url: &str,
         headers: HeaderMap,
-    ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
+    ) -> Result<impl Stream<Item = io::Result<Bytes>> + use<>, HttpError> {
         self.get_via(url, headers, fragment_param(url, "_clash_outbound"))
             .await
     }
@@ -261,7 +308,7 @@ impl HttpClient {
         url: &str,
         mut headers: HeaderMap,
         outbound: Option<&str>,
-    ) -> anyhow::Result<impl Stream<Item = io::Result<Bytes>> + use<>> {
+    ) -> Result<impl Stream<Item = io::Result<Bytes>> + use<>, HttpError> {
         headers
             .entry(header::USER_AGENT)
             .or_insert(HeaderValue::from_static(DEFAULT_USER_AGENT));
@@ -286,16 +333,18 @@ impl HttpClient {
                 let location = res
                     .headers()
                     .get(header::LOCATION)
-                    .with_context(|| format!("{status} without a location"))?
+                    .ok_or(HttpError::MissingLocation(status))?
                     .to_str()?;
-                anyhow::ensure!(redirects < MAX_REDIRECTS, "too many redirects");
+                if redirects >= MAX_REDIRECTS {
+                    return Err(HttpError::TooManyRedirects);
+                }
                 redirects += 1;
                 let next = url.join(location)?;
-                anyhow::ensure!(
-                    url.scheme() != "https" || next.scheme() == "https",
-                    "redirected from HTTPS to {}",
-                    next.scheme()
-                );
+                if url.scheme() == "https" && next.scheme() != "https" {
+                    return Err(HttpError::InsecureRedirect(
+                        next.scheme().to_owned(),
+                    ));
+                }
                 if next.origin() != url.origin() {
                     let agent = headers.remove(header::USER_AGENT);
                     headers =
@@ -304,14 +353,16 @@ impl HttpClient {
                 url = next;
                 continue;
             }
-            anyhow::ensure!(status.is_success(), "unexpected status {status}");
+            if !status.is_success() {
+                return Err(HttpError::Status(status));
+            }
             break BodyDataStream::new(res.into_body());
         };
 
         let timeout = self.timeout;
         Ok(futures::stream::try_unfold(
-            body,
-            move |mut body| async move {
+            (body, MAX_DOWNLOAD),
+            move |(mut body, left)| async move {
                 let chunk = tokio::time::timeout(timeout, body.next())
                     .await
                     .map_err(|_| {
@@ -320,10 +371,16 @@ impl HttpClient {
                             "response body timed out",
                         )
                     })?;
-                Ok(chunk
-                    .transpose()
-                    .map_err(map_io_error)?
-                    .map(|chunk| (chunk, body)))
+                let Some(chunk) = chunk.transpose().map_err(HttpError::Body)? else {
+                    return Ok(None);
+                };
+                let left = left.checked_sub(chunk.len()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "response body is too large",
+                    )
+                })?;
+                Ok(Some((chunk, (body, left))))
             },
         ))
     }
@@ -347,7 +404,7 @@ pub async fn download<P>(
     url: &str,
     path: P,
     http_client: &HttpClient,
-) -> anyhow::Result<()>
+) -> Result<(), HttpError>
 where
     P: AsRef<Path> + std::marker::Send,
 {
@@ -365,7 +422,7 @@ pub async fn download_to_temp(
     url: &str,
     parent: &Path,
     http_client: &HttpClient,
-) -> anyhow::Result<tempfile::NamedTempFile> {
+) -> Result<tempfile::NamedTempFile, HttpError> {
     let mut stream = pin!(http_client.get(url, Default::default()).await?);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     while let Some(chunk) = stream.next().await {

@@ -1,16 +1,33 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
+    http::StatusCode,
     response::IntoResponse,
     routing::get,
 };
-use serde_json::json;
+use futures::{FutureExt, TryFutureExt};
+use serde::Serialize;
+use tokio::io::AsyncWriteExt;
 
-use crate::app::{
-    api::{AppState, handlers::utils::TargetQuery},
-    dispatcher::{outbound_handler, route_session},
+use crate::{
+    app::{
+        api::{
+            AppState,
+            handlers::{ApiError, utils::TargetQuery},
+        },
+        dispatcher::{
+            outbound_handler, proxy_quality::parse_proxy_id, reverse_lookup,
+            route_session,
+        },
+        router::RuleInfo,
+    },
+    session::{ConnectStage, ConnectStageName, Network, ProxyName},
 };
 
 pub fn routes() -> Router<Arc<AppState>> {
@@ -26,49 +43,57 @@ async fn proxy_quality(State(state): State<Arc<AppState>>) -> impl IntoResponse 
 
 async fn proxy_quality_history(
     State(state): State<Arc<AppState>>,
-    Path(id): Path<uuid::Uuid>,
+    Path(id): Path<String>,
 ) -> impl IntoResponse {
-    match state.statistics_manager().proxy_quality_history(id) {
+    match parse_proxy_id(&id)
+        .and_then(|proxy| state.statistics_manager().proxy_quality_history(&proxy))
+    {
         Some(history) => Json(history).into_response(),
-        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
+/// How long the network diagnostic waits for the outbound to connect.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Serialize)]
+struct NetworkDiagnostic {
+    host: String,
+    network: String,
+    /// The outbound that the rules select.
+    target: String,
+    rule: Option<RuleInfo>,
+    /// The proxies connected through, as in `/connections`.
+    chains: Vec<ProxyName>,
+    stages: Vec<ConnectStage>,
+}
+
+/// Connects to the target as a client's connection would. Proxies that do not
+/// report whether they reached it count as connected once they are.
 async fn network_diagnostic(
     State(state): State<Arc<AppState>>,
     Query(query): Query<TargetQuery>,
-) -> impl IntoResponse {
-    let mut session = match query.session() {
-        Ok(session) => session,
-        Err(error) => return error.into_response(),
-    };
+) -> Result<Json<NetworkDiagnostic>, ApiError> {
+    let mut session = query.session()?;
     let components = state.components();
-
-    let host = session.destination.host();
-    let dns_started = Instant::now();
-    let dns_result = components.dns_resolver.resolve(&host, false).await;
-    let dns_duration_ms = dns_started.elapsed().as_secs_f64() * 1_000.0;
-    let dns_stage = match dns_result {
-        Ok(Some(ip)) => json!({
-            "name": "dns",
-            "status": "success",
-            "durationMs": dns_duration_ms,
-            "address": ip.to_string(),
-        }),
-        Ok(None) => json!({
-            "name": "dns",
-            "status": "no_answer",
-            "durationMs": dns_duration_ms,
-        }),
-        Err(error) => json!({
-            "name": "dns",
-            "status": "failure",
-            "durationMs": dns_duration_ms,
-            "error": error.to_string(),
-        }),
+    let diagnostics = session.connect_diagnostics.clone();
+    let Some(destination) =
+        reverse_lookup(&components.dns_resolver, &session.destination).await
+    else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("no domain for fake IP {}", session.destination),
+        ));
     };
+    // IP rules see the original address of UDP, but never a fake one.
+    if session.network == Network::Udp && !components.dns_resolver.fake_ip_enabled()
+    {
+        session.resolved_ip = session.destination.ip();
+    }
+    session.destination = destination;
+    session.so_mark = components.outbound_manager.routing_mark();
 
-    let route_started = Instant::now();
+    let routing_started = Instant::now();
     let (target, rule) = route_session(
         &mut session,
         components.dispatcher.get_mode(),
@@ -77,45 +102,60 @@ async fn network_diagnostic(
         None,
     )
     .await;
-    let route_duration_ms = route_started.elapsed().as_secs_f64() * 1_000.0;
-
-    let outbound_started = Instant::now();
     let outbound =
         outbound_handler(&components.outbound_manager, &target, false).await;
-    let effective_target = outbound
-        .as_ref()
-        .map_or_else(|| target.clone(), |proxy| proxy.name().to_owned());
-    let status = match &outbound {
-        Some(proxy) => {
-            match components.outbound_manager.proxy_health_status(proxy).await {
-                Some(true) => "healthy",
-                Some(false) => "unhealthy",
-                None => "unknown",
-            }
-        }
-        None => "not_found",
-    };
+    diagnostics.record(
+        ConnectStageName::RouteSelection,
+        routing_started,
+        &outbound
+            .as_ref()
+            .map(drop)
+            .ok_or(crate::proxy::ProxyError::NoOutbound),
+    );
 
-    Json(json!({
-        "host": host,
-        "network": session.network.to_string(),
-        "stages": [
-            dns_stage,
-            {
-                "name": "route_selection",
-                "status": "success",
-                "durationMs": route_duration_ms,
-                "target": effective_target,
-                "rule": rule.map(|entry| entry.as_map()),
-            },
-            {
-                "name": "outbound_health",
-                "status": status,
-                "durationMs": outbound_started.elapsed().as_secs_f64() * 1_000.0,
-                "outbound": effective_target,
-                "requestedOutbound": target,
-            },
-        ],
+    let mut chains = vec![];
+    if let Some(outbound) = outbound {
+        let resolver = components.dns_resolver.clone();
+        let dial_started = Instant::now();
+        let (stage, dial) = match session.network {
+            Network::Tcp => (
+                ConnectStageName::OutboundConnect,
+                outbound
+                    .connect_stream(&session, resolver)
+                    .and_then(async |mut connected| {
+                        // Some protocols send their request with the first
+                        // write.
+                        let _none = connected.io.write(&[]).await?;
+                        connected.io.flush().await?;
+                        Ok(connected.chain)
+                    })
+                    .boxed(),
+            ),
+            Network::Udp => (
+                ConnectStageName::UdpAssociation,
+                outbound
+                    .connect_datagram(&session, resolver)
+                    .map_ok(|connected| connected.chain)
+                    .boxed(),
+            ),
+        };
+        let result = tokio::time::timeout(DIAL_TIMEOUT, dial)
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("timed out after {} s", DIAL_TIMEOUT.as_secs()),
+                ))
+            });
+        diagnostics.record(stage, dial_started, &result.map(|chain| chains = chain));
+    }
+
+    Ok(Json(NetworkDiagnostic {
+        host: session.destination.host(),
+        network: session.network.to_string(),
+        target,
+        rule: rule.map(|entry| entry.info()),
+        chains,
+        stages: diagnostics.snapshot(),
     }))
-    .into_response()
 }

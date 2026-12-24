@@ -3,26 +3,25 @@ mod datagram;
 use super::socks5::{client_handshake, socks_command};
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-    common::errors::new_io_error,
+    common::errors::ProxyError,
     impl_default_connector,
     proxy::{
         AnyStream, Connected, ConnectedDatagram, ConnectedStream, ConnectorType,
         DialWithConnector, HandlerCommonOptions, OutboundHandler, OutboundType,
-        PlainProxyAPIResponse,
-        transport::TransportLayer,
-        utils::{GLOBAL_DIRECT_CONNECTOR, RemoteConnector},
+        PlainProxyAPIResponse, ProxyInfo,
+        transport::{TransportLayer, handshake_deadline},
+        utils::{DirectConnector, RemoteConnector},
     },
-    session::{ConnectStageName, Session, SocksAddr},
+    session::{ConnectStageName, ProxyName, Session, SocksAddr},
 };
 use async_trait::async_trait;
 use datagram::Socks5Datagram;
-use erased_serde::Serialize as ErasedSerialize;
-use std::{collections::HashMap, fmt::Debug, io, sync::Arc};
+use std::{fmt::Debug, sync::Arc};
 use tracing::{debug, trace};
 
 #[derive(Default)]
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub common_opts: HandlerCommonOptions,
     pub server: String,
     pub port: u16,
@@ -67,13 +66,13 @@ impl Handler {
             s
         };
 
-        client_handshake(
+        handshake_deadline(client_handshake(
             &mut s,
             &sess.destination,
             socks_command::CONNECT,
             self.opts.user.clone(),
             self.opts.password.clone(),
-        )
+        ))
         .await?;
 
         Ok(s)
@@ -92,18 +91,18 @@ impl Handler {
             s
         };
 
-        let bind_addr = client_handshake(
+        let bind_addr = handshake_deadline(client_handshake(
             &mut s,
             &sess.destination,
             socks_command::UDP_ASSOCIATE,
             self.opts.user.clone(),
             self.opts.password.clone(),
-        )
+        ))
         .await?;
 
-        let bind_ip = bind_addr
-            .ip()
-            .ok_or(new_io_error("missing IP in bind address"))?;
+        let bind_ip = bind_addr.ip().ok_or_else(|| {
+            ProxyError::Protocol("missing IP in bind address".into())
+        })?;
         // An unspecified BND.ADDR is replaced by a fresh resolution of the
         // server, which may differ from the address replies come from.
         let relay_ip = (!bind_ip.is_unspecified()).then_some(bind_ip);
@@ -111,12 +110,8 @@ impl Handler {
             trace!("bind address is unspecified, resolving server address");
             let remote_addr = proxy_server_resolver(&resolver)
                 .resolve(&self.opts.server, false)
-                .await
-                .map_err(|x| new_io_error(x.to_string().as_str()))?;
-            remote_addr.ok_or(new_io_error(
-                "no bind addr returned from server and failed to resolve server \
-                 address",
-            ))?
+                .await?;
+            remote_addr.ok_or(ProxyError::TargetResolution)?
         } else {
             trace!("using server returned bind addr {}", bind_ip);
             bind_ip
@@ -139,13 +134,13 @@ impl Handler {
             relay_ip,
             datagram.io,
         );
-        Ok(Connected::via(Box::new(d), self.name(), datagram.chain))
+        Ok(Connected::via(Box::new(d), self, datagram.chain))
     }
 }
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -175,10 +170,7 @@ impl OutboundHandler for Handler {
         self.connect_stream_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -199,10 +191,7 @@ impl OutboundHandler for Handler {
         self.connect_datagram_with_connector(
             sess,
             resolver,
-            dialer
-                .as_ref()
-                .unwrap_or(&GLOBAL_DIRECT_CONNECTOR.clone())
-                .as_ref(),
+            dialer.as_deref().unwrap_or(&DirectConnector),
         )
         .await
     }
@@ -232,14 +221,11 @@ impl OutboundHandler for Handler {
         sess.connect_diagnostics.record(
             ConnectStageName::ProxyHandshake,
             handshake_started,
-            &handshake_result
-                .as_ref()
-                .map(|_| ())
-                .map_err(|err| io::Error::other(err.to_string())),
+            &handshake_result,
         );
         let s = handshake_result?;
 
-        Ok(Connected::via(s, self.name(), chain))
+        Ok(Connected::via(s, self, chain))
     }
 
     async fn connect_datagram_with_connector(
@@ -267,19 +253,15 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        let mut m = HashMap::new();
-        m.insert("server".to_owned(), Box::new(self.opts.server.clone()) as _);
-        m.insert("port".to_owned(), Box::new(self.opts.port) as _);
-        if let Some(username) = self.opts.user.as_ref() {
-            m.insert("username".to_owned(), Box::new(username.clone()) as _);
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            username: self.opts.user.clone(),
+            tls: self.opts.tls_client.is_some().then_some(true),
+            ..Default::default()
         }
-        if self.opts.tls_client.is_some() {
-            m.insert("tls".to_owned(), Box::new(true) as _);
-        }
-        m
     }
 }
 
@@ -292,7 +274,7 @@ mod tests {
         proxy::{
             socks::outbound::{Handler, HandlerOptions},
             utils::{
-                GLOBAL_DIRECT_CONNECTOR,
+                DirectConnector,
                 test_utils::{
                     Suite,
                     consts::{IMAGE_SOCKS5, LOCAL_ADDR},
@@ -395,7 +377,7 @@ mod tests {
         let port = 10002_u16;
         let runner = get_socks5_runner(false, host_port).await?;
         let opts = HandlerOptions {
-            name: "test-socks5-no-auth".to_owned(),
+            name: "test-socks5-no-auth".into(),
             common_opts: Default::default(),
             server: server_addr(&runner),
             port,
@@ -416,7 +398,7 @@ mod tests {
         let port = 10002_u16;
         let runner = get_socks5_runner(true, host_port).await?;
         let opts = HandlerOptions {
-            name: "test-socks5-auth".to_owned(),
+            name: "test-socks5-auth".into(),
             common_opts: Default::default(),
             server: server_addr(&runner),
             port,
@@ -426,9 +408,7 @@ mod tests {
             ..Default::default()
         };
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
+        handler.register_connector(Arc::new(DirectConnector)).await;
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
     }
 }

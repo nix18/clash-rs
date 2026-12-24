@@ -1,11 +1,9 @@
 use crate::{
     DNSListenAddr, DnsMessageExchanger,
-    utils::{
-        load_cert_chain, load_default_cert, load_default_key, load_priv_key,
-        new_io_error,
-    },
+    utils::{load_cert_chain, load_priv_key, self_signed_cert},
 };
 use async_trait::async_trait;
+use hickory_net::NetError;
 use hickory_proto::{
     op::{
         Header, HeaderCounts, Message, MessageType, Metadata, OpCode, ResponseCode,
@@ -23,13 +21,13 @@ use rustls::{
     server::ResolvesServerCert,
     sign::{CertifiedKey, SingleCertAndKey},
 };
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{debug, error, info, warn};
 
-/// The certificate of an encrypted DNS server: the configured one, or a
-/// built-in self-signed one.
+/// The certificate of an encrypted DNS server: the configured one, or a new
+/// self-signed one.
 fn server_cert(
     cwd: &Path,
     cert: Option<String>,
@@ -40,17 +38,23 @@ fn server_cert(
             load_cert_chain(&cwd.join(cert))?,
             load_priv_key(&cwd.join(key))?,
         ),
-        (None, None) => (load_default_cert(), load_default_key()),
-        _ => return Err(new_io_error("ca-cert and ca-key must be set together")),
+        (None, None) => self_signed_cert()?,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ca-cert and ca-key must be set together",
+            ));
+        }
     };
-    let provider = CryptoProvider::get_default()
-        .ok_or_else(|| new_io_error("no default crypto provider installed"))?;
-    let key = CertifiedKey::from_der(certs, key, provider).map_err(new_io_error)?;
+    let provider = CryptoProvider::get_default().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no default crypto provider installed",
+        )
+    })?;
+    let key =
+        CertifiedKey::from_der(certs, key, provider).map_err(io::Error::other)?;
     Ok(Arc::new(SingleCertAndKey::from(key)))
-}
-
-struct DnsListener<H: RequestHandler> {
-    server: Server<H>,
 }
 
 struct DnsHandler<X> {
@@ -64,7 +68,9 @@ pub enum DNSError {
     #[error("invalid OP code: {0}")]
     InvalidOpQuery(String),
     #[error("query failed: {0}")]
-    QueryFailed(String),
+    QueryFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("dns server error: {0}")]
+    Server(#[from] NetError),
 }
 
 impl<X> DnsHandler<X>
@@ -96,7 +102,7 @@ where
             .queries
             .queries()
             .first()
-            .ok_or(DNSError::QueryFailed("no query".to_string()))?;
+            .ok_or(DNSError::InvalidOpQuery("no query".into()))?;
 
         if query.query_type() == RecordType::AAAA && !self.exchanger.ipv6() {
             metadata.authoritative = true;
@@ -106,7 +112,7 @@ where
             return response_handle
                 .send_response(resp)
                 .await
-                .map_err(|e| DNSError::QueryFailed(e.to_string()));
+                .map_err(DNSError::Server);
         }
 
         let mut m = Message::new(
@@ -156,14 +162,11 @@ where
                     &m.answers,
                 );
 
-                Ok(response_handle
-                    .send_response(rv)
-                    .await
-                    .map_err(|e| DNSError::QueryFailed(e.to_string()))?)
+                Ok(response_handle.send_response(rv).await?)
             }
             Err(e) => {
                 debug!("dns resolve error: {}", e);
-                Err(DNSError::QueryFailed(e.to_string()))
+                Err(e)
             }
         }
     }
@@ -205,11 +208,25 @@ where
 
 pub const DEFAULT_DNS_SERVER_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn get_dns_listener<X>(
+/// The DNS servers that were bound.
+pub struct DnsServers {
+    /// Serves until the shutdown. `None` if nothing was bound.
+    pub serve: Option<futures::future::BoxFuture<'static, Result<(), DNSError>>>,
+    /// What could not be bound.
+    pub failures: Vec<String>,
+}
+
+/// How long queries in progress may hold up the shutdown.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Binds the servers. They serve until `shutdown` completes, and have closed
+/// their sockets once `serve` returns.
+pub async fn bind_dns_servers<X>(
     listen: DNSListenAddr,
     exchanger: X,
     cwd: &Path,
-) -> Option<futures::future::BoxFuture<'static, Result<(), DNSError>>>
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> DnsServers
 where
     X: DnsMessageExchanger + Sync + Send + Unpin + 'static,
 {
@@ -217,100 +234,81 @@ where
     let mut s = Server::new(handler);
 
     let mut has_server = false;
+    let mut failures = Vec::new();
+    let mut bound =
+        |kind: &str, addr: SocketAddr, result: io::Result<()>| match result {
+            Ok(()) => {
+                has_server = true;
+                info!("{kind} DNS server listening on: {addr}");
+            }
+            Err(e) => {
+                error!("failed to listen {kind} DNS server on {addr}: {e}");
+                failures.push(format!("{kind} DNS on {addr}: {e}"));
+            }
+        };
 
     if let Some(addr) = listen.udp {
-        has_server = UdpSocket::bind(addr)
-            .await
-            .map(|x| {
-                info!("UDP dns server listening on: {}", addr);
-                s.register_socket(x);
-            })
-            .inspect_err(|x| {
-                error!("failed to listen UDP DNS server on {}: {}", addr, x);
-            })
-            .is_ok();
+        let socket = UdpSocket::bind(addr).await;
+        bound("UDP", addr, socket.map(|x| s.register_socket(x)));
     }
     if let Some(addr) = listen.tcp {
-        has_server |= TcpListener::bind(addr)
-            .await
-            .map(|x| {
-                info!("TCP dns server listening on: {}", addr);
-                s.register_listener(x, DEFAULT_DNS_SERVER_TIMEOUT, 4096);
-            })
-            .inspect_err(|x| {
-                error!("failed to listen TCP DNS server on {}: {}", addr, x);
-            })
-            .is_ok();
+        let listener = TcpListener::bind(addr).await;
+        let result = listener
+            .map(|x| s.register_listener(x, DEFAULT_DNS_SERVER_TIMEOUT, 4096));
+        bound("TCP", addr, result);
     }
     if let Some(c) = listen.doh {
-        has_server |= TcpListener::bind(c.addr)
-            .await
-            .and_then(|x| {
-                s.register_https_listener(
-                    x,
-                    DEFAULT_DNS_SERVER_TIMEOUT,
-                    server_cert(cwd, c.ca_cert, c.ca_key)?,
-                    c.hostname,
-                    "/dns-query".to_string(),
-                )?;
-                info!("DoH server listening on: {}", c.addr);
-                Ok(())
-            })
-            .inspect_err(|x| {
-                error!("failed to listen DoH server on {}: {}", c.addr, x);
-            })
-            .is_ok();
+        let result = TcpListener::bind(c.addr).await.and_then(|x| {
+            s.register_https_listener(
+                x,
+                DEFAULT_DNS_SERVER_TIMEOUT,
+                server_cert(cwd, c.ca_cert, c.ca_key)?,
+                c.hostname,
+                "/dns-query".to_string(),
+            )
+        });
+        bound("DoH", c.addr, result);
     }
     if let Some(c) = listen.dot {
-        has_server |= TcpListener::bind(c.addr)
-            .await
-            .and_then(|x| {
-                s.register_tls_listener(
-                    x,
-                    DEFAULT_DNS_SERVER_TIMEOUT,
-                    server_cert(cwd, c.ca_cert, c.ca_key)?,
-                )?;
-                info!("DoT dns server listening on: {}", c.addr);
-                Ok(())
-            })
-            .inspect_err(|x| {
-                error!("failed to listen DoT DNS server on {}: {}", c.addr, x);
-            })
-            .is_ok();
+        let result = TcpListener::bind(c.addr).await.and_then(|x| {
+            s.register_tls_listener(
+                x,
+                DEFAULT_DNS_SERVER_TIMEOUT,
+                server_cert(cwd, c.ca_cert, c.ca_key)?,
+            )
+        });
+        bound("DoT", c.addr, result);
     }
-
     if let Some(c) = listen.doh3 {
-        has_server |= UdpSocket::bind(c.addr)
-            .await
-            .and_then(|x| {
-                s.register_h3_listener(
-                    x,
-                    DEFAULT_DNS_SERVER_TIMEOUT,
-                    server_cert(cwd, c.ca_cert, c.ca_key)?,
-                    c.hostname,
-                )?;
-                info!("DoT3 dns server listening on: {}", c.addr);
-                Ok(())
-            })
-            .inspect_err(|x| {
-                error!("failed to listen DoH3 DNS server on {}: {}", c.addr, x);
-            })
-            .is_ok();
+        let result = UdpSocket::bind(c.addr).await.and_then(|x| {
+            s.register_h3_listener(
+                x,
+                DEFAULT_DNS_SERVER_TIMEOUT,
+                server_cert(cwd, c.ca_cert, c.ca_key)?,
+                c.hostname,
+            )
+        });
+        bound("DoH3", c.addr, result);
     }
 
-    if !has_server {
-        return None;
-    }
-
-    let mut l = DnsListener { server: s };
-
-    Some(Box::pin(async move {
-        info!("starting DNS server");
-        l.server.block_until_done().await.map_err(|x| {
-            warn!("dns server error: {}", x);
-            DNSError::Io(new_io_error(format!("dns server error: {x}")))
-        })
-    }))
+    let serve = has_server.then(|| {
+        Box::pin(async move {
+            let result = tokio::select! {
+                result = s.block_until_done() => result,
+                () = shutdown => {
+                    let stop = s.shutdown_gracefully();
+                    tokio::time::timeout(SHUTDOWN_TIMEOUT, stop)
+                        .await
+                        .unwrap_or(Ok(()))
+                }
+            };
+            result.map_err(|x| {
+                warn!("dns server error: {}", x);
+                x.into()
+            })
+        }) as _
+    });
+    DnsServers { serve, failures }
 }
 
 #[cfg(test)]
@@ -443,13 +441,18 @@ mod tests {
             }),
         };
 
-        let listener =
-            super::get_dns_listener(cfg, mock_exchanger, std::path::Path::new("."))
-                .await;
+        let servers = super::bind_dns_servers(
+            cfg,
+            mock_exchanger,
+            std::path::Path::new("."),
+            std::future::pending(),
+        )
+        .await;
 
-        assert!(listener.is_some());
+        assert!(servers.failures.is_empty(), "{:?}", servers.failures);
+        let serve = servers.serve.ok_or_else(|| anyhow::anyhow!("no server"))?;
         let _handle: JoinHandle<anyhow::Result<()>> = tokio::spawn(async move {
-            listener.unwrap().await?;
+            serve.await?;
             Ok(())
         });
 

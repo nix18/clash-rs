@@ -1,10 +1,10 @@
 use crate::{
-    common::socket_mark::SocketMark,
+    common::{errors::ProxyError, socket_mark::SocketMark},
     dns::{
-        Client, EnhancedResolver, ThreadSafeDNSClient, dns_client::DNSNetMode,
-        helper::make_clients,
+        Client, DnsError, EnhancedResolver, ThreadSafeDNSClient,
+        dns_client::DNSNetMode, helper::make_clients,
     },
-    proxy::utils::{direct_only_registry, must_bind_socket_on_interface},
+    proxy::utils::must_bind_socket_on_interface,
 };
 use async_trait::async_trait;
 use dhcproto::{Decodable, Encodable};
@@ -19,10 +19,11 @@ use std::{
 };
 use tokio::{net::UdpSocket, sync::Mutex, task::yield_now};
 
-use super::config::NameServer;
+use super::{Upstream, config::NameServer};
 use crate::app::net::{
     OutboundInterface, SharedOutboundInterface, get_interface_by_name,
 };
+use hickory_net::NetError;
 use hickory_proto::op::Message;
 use tracing::debug;
 
@@ -69,7 +70,15 @@ impl Client for DhcpClient {
         format!("dhcp#{}", self.iface)
     }
 
-    async fn exchange(&self, msg: &Message) -> anyhow::Result<Message> {
+    fn upstream(&self) -> Upstream {
+        Upstream {
+            id: self.id(),
+            interface: self.outbound_interface.as_ref().map(|x| x.name.clone()),
+            ..Default::default()
+        }
+    }
+
+    async fn exchange(&self, msg: &Message) -> Result<Message, DnsError> {
         let clients = self.resolve().await?;
         let mut dbg_str = vec![];
         for c in &clients {
@@ -80,7 +89,8 @@ impl Client for DhcpClient {
             DHCP_TIMEOUT,
             EnhancedResolver::batch_exchange(&clients, msg),
         )
-        .await?
+        .await
+        .map_err(|_| NetError::Timeout)?
     }
 
     /// Forget the discovered servers, so the next exchange asks DHCP again:
@@ -153,7 +163,7 @@ impl DhcpClient {
                     })
                     .collect(),
                 None,
-                direct_only_registry(),
+                Default::default(),
                 None,
                 self.fw_mark,
                 None,
@@ -213,33 +223,23 @@ impl DhcpClient {
 
         let iface = &self.interface()?;
 
-        let addr = iface.addr_v4.ok_or(io::Error::other(format!(
-            "no address on interface: {:?}",
-            self.iface
-        )))?;
+        let addr = iface
+            .addr_v4
+            .ok_or_else(|| unusable(&self.iface, "no address"))?;
+        let netmask = iface
+            .netmask_v4
+            .ok_or_else(|| unusable(&self.iface, "no netmask"))?;
 
         if Instant::now() < inner.dns_expires_at
             && inner.iface_addr.addr() == addr
-            && inner.iface_addr.netmask()
-                == iface.netmask_v4.ok_or(io::Error::other(format!(
-                    "no netmask on iface: {:?}",
-                    self.iface
-                )))?
+            && inner.iface_addr.netmask() == netmask
         {
             Ok(Lease::Valid(inner.clients.clone()))
         } else {
             inner.dns_expires_at = Instant::now().add(DHCP_TTL);
-            inner.iface_addr = ipnet::IpNet::new(
-                addr.into(),
-                u32::from(iface.netmask_v4.ok_or(io::Error::other("no netmask"))?)
-                    .count_ones() as _,
-            )
-            .map_err(|_x| {
-                io::Error::other(format!(
-                    "invalid netmask: {}",
-                    iface.netmask_v4.expect("expect netmask parse error")
-                ))
-            })?;
+            inner.iface_addr =
+                ipnet::IpNet::with_netmask(addr.into(), netmask.into())
+                    .map_err(|_| unusable(&self.iface, "invalid netmask"))?;
             Ok(expired)
         }
     }
@@ -250,6 +250,13 @@ enum Lease {
     Valid(Vec<ThreadSafeDNSClient>),
     /// Ask DHCP again; `generation` is the reset count when this was decided.
     Expired { generation: u64, discoveries: u64 },
+}
+
+fn unusable(iface: &str, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        format!("{why} on interface {iface}"),
+    )
 }
 
 /// A socket on the DHCP client port of `iface`, shared with the system's own
@@ -278,18 +285,14 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
     debug!("probing NS servers from DHCP");
     let socket = listen_dhcp_client(iface).await?;
 
-    let mac_address = &iface
+    let mac_address = iface
         .mac_addr
         .as_ref()
-        .ok_or(io::Error::other(format!(
-            "no MAC address on interface: {iface:?}"
-        )))?
+        .ok_or_else(|| unusable(&iface.name, "no MAC address"))?
         .split(':')
-        .map(|x| {
-            u8::from_str_radix(x, 16)
-                .map_err(|_x| io::Error::other("malformed MAC addr"))
-        })
-        .collect::<io::Result<Vec<u8>>>()?;
+        .map(|x| u8::from_str_radix(x, 16))
+        .collect::<Result<Vec<u8>, _>>()
+        .map_err(|_| unusable(&iface.name, "malformed MAC address"))?;
 
     let mut msg = dhcproto::v4::Message::default();
     msg.set_flags(dhcproto::v4::Flags::default().set_broadcast())
@@ -376,12 +379,12 @@ async fn probe_dns_server(iface: &OutboundInterface) -> io::Result<Vec<Ipv4Addr>
 
     tokio::select! {
         result = &mut rx => {
-            result.map_err(|_x| io::Error::other("channel error"))
+            result.map_err(|_| io::ErrorKind::BrokenPipe.into())
         },
 
         _ = tokio::time::sleep(Duration::from_secs(10)) => {
             debug!("DHCP timeout after 10 secs");
-            Err(io::Error::other("dhcp timeout"))
+            Err(ProxyError::Timeout("DHCP discovery").into())
         }
     }
 }
@@ -399,7 +402,7 @@ mod test {
     use super::DhcpClient;
     use crate::{
         app::net::get_outbound_interface,
-        dns::{Client, dhcp::probe_dns_server},
+        dns::{Client, DnsError, dhcp::probe_dns_server},
     };
 
     #[derive(Debug, Default)]
@@ -411,7 +414,7 @@ mod test {
             "upstream".into()
         }
 
-        async fn exchange(&self, _: &Message) -> anyhow::Result<Message> {
+        async fn exchange(&self, _: &Message) -> Result<Message, DnsError> {
             unreachable!()
         }
 

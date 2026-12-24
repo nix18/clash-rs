@@ -1,10 +1,48 @@
 mod datagram;
 mod stream;
 
-use std::{collections::HashMap, io, sync::Arc, time::Duration};
+/// An engine error with its chain kept reachable through `source`; the
+/// engine's eyre report is not a `std::error::Error` itself.
+#[derive(Debug)]
+struct EngineError<R> {
+    context: &'static str,
+    report: R,
+}
+
+type EngineCause = dyn std::error::Error + Send + Sync + 'static;
+
+impl<R> EngineError<R>
+where
+    R: AsRef<EngineCause>
+        + std::fmt::Debug
+        + std::fmt::Display
+        + Send
+        + Sync
+        + 'static,
+{
+    fn io(context: &'static str, report: R) -> std::io::Error {
+        std::io::Error::other(Self { context, report })
+    }
+}
+
+impl<R: std::fmt::Display> std::fmt::Display for EngineError<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.context, self.report)
+    }
+}
+
+impl<R> std::error::Error for EngineError<R>
+where
+    R: AsRef<EngineCause> + std::fmt::Debug + std::fmt::Display,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.report.as_ref())
+    }
+}
+
+use std::{io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use erased_serde::Serialize as ErasedSerialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -13,17 +51,17 @@ use wind_naive::{NaiveOutbound, NaiveOutboundOpts, SocketPolicy};
 
 use crate::{
     app::dns::{ThreadSafeDNSResolver, proxy_server_resolver},
-    proxy::{Connected, ConnectedDatagram, ConnectedStream},
-    session::Session,
+    proxy::{Connected, ConnectedDatagram, ConnectedStream, ProxyError},
+    session::{ProxyName, Session},
 };
 
 use super::{
     ConnectorType, DialWithConnector, OutboundHandler, OutboundType,
-    PlainProxyAPIResponse,
+    PlainProxyAPIResponse, ProxyInfo,
 };
 
 pub struct HandlerOptions {
-    pub name: String,
+    pub name: ProxyName,
     pub server: String,
     pub port: u16,
     pub udp: bool,
@@ -170,7 +208,7 @@ impl Handler {
             }
             None => NaiveOutbound::new(opts).await,
         }
-        .map_err(|error| io::Error::other(format!("Naive engine: {error}")))?;
+        .map_err(|error| EngineError::io("Naive engine", error))?;
         let engine = Arc::new(CachedEngine {
             outbound: Arc::new(outbound),
             resolver_rule,
@@ -296,11 +334,14 @@ fn session_socket_policy(sess: &Session) -> io::Result<Option<SocketPolicy>> {
                 interface: Some(socket_interface(interface)),
                 so_mark: None,
             })),
-            None if sess.typ == crate::session::Type::Tun => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Naive TUN session has no outbound interface to bind; refusing to \
-                 follow the default route back into the TUN",
-            )),
+            // Unbound, it would follow the default route back into the TUN.
+            None if sess.typ == crate::session::Type::Tun => {
+                Err(ProxyError::Unsupported(
+                    "a Naive TUN session without an outbound interface to bind"
+                        .into(),
+                )
+                .into())
+            }
             None => Ok(None),
         }
     }
@@ -336,7 +377,7 @@ impl DialWithConnector for Handler {}
 
 #[async_trait]
 impl OutboundHandler for Handler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.opts.name
     }
 
@@ -362,8 +403,7 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedStream> {
         let deadline = tokio::time::sleep(self.opts.request_timeout).deadline();
-        let timed_out =
-            |_| io::Error::new(io::ErrorKind::TimedOut, "Naive CONNECT timed out");
+        let timed_out = |_| io::Error::from(ProxyError::Timeout("Naive CONNECT"));
         let engine =
             tokio::time::timeout_at(deadline, self.outbound(sess, &resolver))
                 .await
@@ -380,7 +420,7 @@ impl OutboundHandler for Handler {
         .map_err(timed_out)
         .flatten()
         .inspect_err(|_| engine.dial_failed())?;
-        Ok(Connected::new(Box::new(io), self.name()))
+        Ok(Connected::new(Box::new(io), self))
     }
 
     async fn connect_datagram(
@@ -389,21 +429,16 @@ impl OutboundHandler for Handler {
         resolver: ThreadSafeDNSResolver,
     ) -> io::Result<ConnectedDatagram> {
         if !self.opts.udp {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Naive UDP-over-TCP is disabled",
-            ));
+            return Err(ProxyError::Unsupported(
+                "Naive UDP-over-TCP with `udp` disabled".into(),
+            )
+            .into());
         }
         let deadline = tokio::time::sleep(self.opts.request_timeout).deadline();
         let outbound =
             tokio::time::timeout_at(deadline, self.outbound(sess, &resolver))
                 .await
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Naive engine initialization timed out",
-                    )
-                })??;
+                .map_err(|_| ProxyError::Timeout("Naive engine initialization"))??;
         Ok(Connected::new(
             Box::new(datagram::new_datagram(
                 outbound,
@@ -411,7 +446,7 @@ impl OutboundHandler for Handler {
                 deadline,
                 self.cancel.child_token(),
             )),
-            self.name(),
+            self,
         ))
     }
 
@@ -420,17 +455,14 @@ impl OutboundHandler for Handler {
     }
 }
 
-#[async_trait]
 impl PlainProxyAPIResponse for Handler {
-    async fn as_map(&self) -> HashMap<String, Box<dyn ErasedSerialize + Send>> {
-        // Do not expose authentication material or native library paths.
-        let mut map: HashMap<String, Box<dyn ErasedSerialize + Send>> =
-            HashMap::new();
-        map.insert("server".into(), Box::new(self.opts.server.clone()));
-        map.insert("port".into(), Box::new(self.opts.port));
-        map.insert("quic".into(), Box::new(self.opts.wind.quic_enabled));
-        map.insert("udp".into(), Box::new(self.opts.udp));
-        map
+    fn info(&self) -> ProxyInfo {
+        ProxyInfo {
+            server: Some(self.opts.server.clone()),
+            port: Some(self.opts.port),
+            quic: Some(self.opts.wind.quic_enabled),
+            ..Default::default()
+        }
     }
 }
 
@@ -536,6 +568,16 @@ mod tests {
 #[cfg(test)]
 mod dns_tests {
     use super::*;
+
+    #[test]
+    fn engine_errors_keep_their_cause() {
+        use crate::common::errors::FailureReason;
+        let report = eyre::Report::new(io::Error::from(io::ErrorKind::TimedOut))
+            .wrap_err("dial");
+        let err = EngineError::io("Naive CONNECT", report);
+        assert_eq!(FailureReason::of(&err), FailureReason::Timeout);
+        assert!(err.to_string().starts_with("Naive CONNECT: dial"));
+    }
     use crate::app::dns::MockClashResolver;
 
     fn resolver(mut mock: MockClashResolver) -> ThreadSafeDNSResolver {
@@ -715,7 +757,7 @@ mod dns_tests {
 
         let mut mock = MockClashResolver::new();
         mock.expect_resolve_all()
-            .returning(|_, _| Err(anyhow::anyhow!("synthetic failure")));
+            .returning(|_, _| Err(crate::app::dns::DnsError::NoNameserver));
         assert!(
             resolve_server_rule(
                 "proxy.example",

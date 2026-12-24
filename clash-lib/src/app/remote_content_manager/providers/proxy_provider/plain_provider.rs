@@ -1,14 +1,13 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use erased_serde::Serialize;
 use tracing::debug;
 
 use crate::{
     Error,
     app::remote_content_manager::{
         healthcheck::HealthCheck,
-        providers::{Provider, ProviderType, ProviderVehicleType},
+        providers::{Provider, ProviderInfo, ProviderType, ProviderVehicleType},
     },
     proxy::AnyOutboundHandler,
 };
@@ -29,13 +28,11 @@ impl PlainProvider {
         name: String,
         proxies: Vec<AnyOutboundHandler>,
         hc: HealthCheck,
-    ) -> anyhow::Result<Self> {
+    ) -> crate::Result<Self> {
         let hc = Arc::new(hc);
 
         if proxies.is_empty() {
-            return Err(
-                Error::InvalidConfig(format!("{name}: proxies is empty")).into()
-            );
+            return Err(Error::InvalidConfig(format!("{name}: proxies is empty")));
         }
 
         if hc.auto() {
@@ -72,17 +69,8 @@ impl Provider for PlainProvider {
         Ok(())
     }
 
-    async fn as_map(&self) -> HashMap<String, Box<dyn Serialize + Send>> {
-        let mut m: HashMap<String, Box<dyn Serialize + Send>> = HashMap::new();
-
-        m.insert("name".to_owned(), Box::new(self.name().to_string()));
-        m.insert("type".to_owned(), Box::new(self.typ().to_string()));
-        m.insert(
-            "vehicleType".to_owned(),
-            Box::new(self.vehicle_type().to_string()),
-        );
-
-        m
+    async fn info(&self) -> ProviderInfo {
+        ProviderInfo::new(self)
     }
 }
 

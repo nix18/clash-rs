@@ -4,12 +4,12 @@ use async_trait::async_trait;
 use hickory_proto::op;
 
 use crate::{
-    app::dns::{ClashResolver, ResolverKind, ThreadSafeDNSResolver},
+    app::dns::{ClashResolver, DnsError, ResolverKind, ThreadSafeDNSResolver},
     proxy::{
         ConnectedDatagram, ConnectedStream, ConnectorType, DialWithConnector,
         OutboundHandler, OutboundType,
     },
-    session::Session,
+    session::{ProxyName, Session},
 };
 
 pub struct NoopResolver;
@@ -20,7 +20,7 @@ impl ClashResolver for NoopResolver {
         &self,
         _host: &str,
         _enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::IpAddr>> {
+    ) -> Result<Option<std::net::IpAddr>, DnsError> {
         Ok(None)
     }
 
@@ -28,16 +28,16 @@ impl ClashResolver for NoopResolver {
         &self,
         _host: &str,
         _enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv4Addr>> {
-        Ok(None)
+    ) -> Result<Vec<std::net::Ipv4Addr>, DnsError> {
+        Ok(vec![])
     }
 
     async fn resolve_v6(
         &self,
         _host: &str,
         _enhanced: bool,
-    ) -> anyhow::Result<Option<std::net::Ipv6Addr>> {
-        Ok(None)
+    ) -> Result<Vec<std::net::Ipv6Addr>, DnsError> {
+        Ok(vec![])
     }
 
     async fn cached_for(&self, _ip: std::net::IpAddr) -> Option<String> {
@@ -45,8 +45,11 @@ impl ClashResolver for NoopResolver {
     }
 
     /// Used for DNS Server
-    async fn exchange(&self, _message: &op::Message) -> anyhow::Result<op::Message> {
-        Err(anyhow::anyhow!("unsupported"))
+    async fn exchange(
+        &self,
+        _message: &op::Message,
+    ) -> Result<op::Message, DnsError> {
+        Err(DnsError::SystemResolver)
     }
 
     /// Only used for look up fake IP
@@ -75,7 +78,7 @@ impl ClashResolver for NoopResolver {
 
 #[derive(Debug)]
 pub struct NoopOutboundHandler {
-    pub name: String,
+    pub name: ProxyName,
 }
 
 #[async_trait]
@@ -87,7 +90,7 @@ impl DialWithConnector for NoopOutboundHandler {
 
 #[async_trait]
 impl OutboundHandler for NoopOutboundHandler {
-    fn name(&self) -> &str {
+    fn identity(&self) -> &ProxyName {
         &self.name
     }
 

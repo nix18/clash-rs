@@ -12,7 +12,7 @@ use std::{
 use crate::{
     app::{
         dns::{
-            ClashResolver, ThreadSafeDNSClient,
+            ClashResolver, DnsError, ThreadSafeDNSClient,
             config::{Config, NameServer},
             dns_client::{DNSNetMode, DnsClient, Opts},
             filters::{DomainFilter, FallbackFilter, FallbackMatcher, FallbackRule},
@@ -21,7 +21,8 @@ use crate::{
         },
         profile::ThreadSafeCacheFile,
     },
-    proxy,
+    common::errors::FailureReason,
+    config::proxy::PROXY_DIRECT,
 };
 
 fn query(host: &str, ty: rr::RecordType) -> op::Message {
@@ -53,10 +54,10 @@ async fn concurrent_lookup_survives_leader_cancellation_and_shares_errors() {
             "test".into()
         }
 
-        async fn exchange(&self, _: &op::Message) -> anyhow::Result<op::Message> {
+        async fn exchange(&self, _: &op::Message) -> Result<op::Message, DnsError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.release.notified().await;
-            anyhow::bail!("upstream unavailable")
+            return Err(DnsError::NoNameserver);
         }
     }
 
@@ -103,7 +104,7 @@ async fn concurrent_lookup_survives_leader_cancellation_and_shares_errors() {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("upstream unavailable")
+                .contains("no nameserver available")
         );
     }
     assert!(resolver.pending_lookups.is_empty());
@@ -238,7 +239,7 @@ dns:
         assert_eq!(ip.to_string(), "fdfe:dcba:9876::4");
         assert!(resolver.is_fake_ip(ip).await);
         assert_eq!(resolver.reverse_lookup(ip).await.as_deref(), Some(host));
-        assert_eq!(resolver.resolve_v6(host, true).await.unwrap(), Some(addr.0));
+        assert_eq!(resolver.resolve_v6(host, true).await.unwrap(), [addr.0]);
 
         let a = exchange_with_resolver(&resolver, &query(host, RecordType::A))
             .await
@@ -344,7 +345,7 @@ async fn test_resolve_v6_literal_when_ipv6_disabled() {
         .expect("resolve_v6 should not error for IPv6 literal when ipv6 disabled");
     assert_eq!(
         result,
-        Some("::1".parse::<std::net::Ipv6Addr>().unwrap()),
+        ["::1".parse::<std::net::Ipv6Addr>().unwrap()],
         "IPv6 literal should be returned directly"
     );
 }
@@ -415,7 +416,10 @@ async fn clear_cache_during_exchange_preserves_new_response() {
             "test".into()
         }
 
-        async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+        async fn exchange(
+            &self,
+            msg: &op::Message,
+        ) -> Result<op::Message, DnsError> {
             let ip = if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 self.release_first.notified().await;
                 OLD
@@ -444,10 +448,10 @@ async fn clear_cache_during_exchange_preserves_new_response() {
     assert!(futures::poll!(&mut old_query).is_pending());
     assert_eq!(upstream.calls.load(Ordering::Relaxed), 1);
     resolver.clear_cache().await;
-    assert_eq!(lookup().await.unwrap(), Some(NEW));
+    assert_eq!(lookup().await.unwrap(), [NEW]);
     upstream.release_first.notify_one();
-    assert_eq!(old_query.await.unwrap(), Some(OLD));
-    assert_eq!(lookup().await.unwrap(), Some(NEW));
+    assert_eq!(old_query.await.unwrap(), [OLD]);
+    assert_eq!(lookup().await.unwrap(), [NEW]);
     assert_eq!(upstream.calls.load(Ordering::Relaxed), 2);
 }
 
@@ -494,7 +498,8 @@ async fn test_udp_resolve() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -516,7 +521,8 @@ async fn test_tcp_resolve() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -538,7 +544,8 @@ async fn test_dot_resolve() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -562,7 +569,8 @@ async fn test_doh_resolve() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -584,7 +592,8 @@ async fn test_dhcp_client() {
         path: None,
         iface: None,
         default_iface: None,
-        proxy: get_default_outbound(),
+        proxy: PROXY_DIRECT.to_owned(),
+        outbounds: Default::default(),
         ecs: None,
         fw_mark: None,
         rule_dispatch: None,
@@ -627,9 +636,6 @@ async fn test_client(c: ThreadSafeDNSClient) {
     assert!(!ips.is_empty());
     assert!(!ips[0].is_unspecified());
     assert!(ips[0].is_ipv6());
-}
-fn get_default_outbound() -> Arc<dyn crate::proxy::OutboundHandler> {
-    Arc::new(proxy::direct::Handler::new("default_direct"))
 }
 
 #[tokio::test]
@@ -774,7 +780,7 @@ fn make_outbound_registry(
     for (name, server) in entries {
         let h: Arc<dyn crate::proxy::OutboundHandler> =
             Arc::new(SocksHandler::new(SocksHandlerOptions {
-                name: name.to_string(),
+                name: (*name).into(),
                 common_opts: HandlerCommonOptions::default(),
                 server: server.to_string(),
                 port: 1080,
@@ -1045,7 +1051,7 @@ async fn test_fake_ip_lookup_skipped_for_proxy_server_domain() {
 
     // A real lookup may fail or still be in flight; what must never
     // happen is a fabricated address for a proxy server name.
-    if let Ok(Ok(Some(ip))) = result {
+    for ip in result.into_iter().flatten().flatten() {
         assert!(
             !resolver.is_fake_ip(std::net::IpAddr::V4(ip)).await,
             "proxy server domain must bypass the fake-IP pool"
@@ -1069,8 +1075,20 @@ async fn test_hosts_entry_of_the_other_family_has_no_address() {
     resolver.hosts = Some(Arc::new(hosts));
     resolver.set_ipv6(true);
 
-    assert_eq!(resolver.resolve_v4("v6.test", true).await.unwrap(), None);
-    assert_eq!(resolver.resolve_v6("v4.test", true).await.unwrap(), None);
+    assert!(
+        resolver
+            .resolve_v4("v6.test", true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        resolver
+            .resolve_v6("v4.test", true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     for (host, ip) in [("v4.test", "192.0.2.1"), ("v6.test", "2001:db8::1")] {
         assert_eq!(
             resolver.resolve(host, true).await.unwrap(),
@@ -1129,14 +1147,14 @@ async fn internal_lookups_get_hosts_entries() -> anyhow::Result<()> {
     };
     for resolver in [resolver, for_proxies, for_nameservers] {
         let v4 = resolver.resolve_v4("a.LAN.test", false).await?;
-        assert_eq!(v4, Some("192.0.2.1".parse()?));
+        assert_eq!(v4, ["192.0.2.1".parse::<Ipv4Addr>()?]);
         if resolver.ipv6() {
             let v6 = resolver.resolve_v6("lan.test", false).await?;
-            assert_eq!(v6, Some("2001:db8::1".parse()?));
+            assert_eq!(v6, ["2001:db8::1".parse::<net::Ipv6Addr>()?]);
         }
         // An address is not a name.
         let literal = resolver.resolve_v4("192.0.2.9", false).await?;
-        assert_eq!(literal, Some("192.0.2.9".parse()?));
+        assert_eq!(literal, ["192.0.2.9".parse::<Ipv4Addr>()?]);
     }
     Ok(())
 }
@@ -1194,7 +1212,10 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
             "recording".to_owned()
         }
 
-        async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+        async fn exchange(
+            &self,
+            msg: &op::Message,
+        ) -> Result<op::Message, DnsError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let q = msg.queries.first().unwrap();
             let got = q.name().to_ascii();
@@ -1308,17 +1329,17 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
     // Domain -> external target domain queries upstream for the mapped target.
     assert_eq!(
         resolver.resolve_v4("proxy.example.com", false).await?,
-        Some(Ipv4Addr::new(14, 23, 28, 67))
+        [Ipv4Addr::new(14, 23, 28, 67)]
     );
     assert_eq!(
         resolver.resolve_v6("proxy.example.com", false).await?,
-        Some("2001:db8::14".parse()?)
+        ["2001:db8::14".parse::<net::Ipv6Addr>()?]
     );
     // Domain -> domain -> static IP resolves without hitting upstream.
     let calls_before_chain = upstream.calls.load(Ordering::SeqCst);
     assert_eq!(
         resolver.resolve_v4("hop1.example.com", false).await?,
-        Some(Ipv4Addr::new(10, 0, 0, 5))
+        [Ipv4Addr::new(10, 0, 0, 5)]
     );
     assert_eq!(upstream.calls.load(Ordering::SeqCst), calls_before_chain);
 
@@ -1416,15 +1437,15 @@ async fn hosts_domain_mapping_resolves_target_and_guards_cycles()
     // Self-cycle, multi-hop cycle, and excessive depth fall back cleanly.
     assert_eq!(
         resolver.resolve_v4("self.example.com", false).await?,
-        Some(Ipv4Addr::new(198, 51, 100, 99))
+        [Ipv4Addr::new(198, 51, 100, 99)]
     );
     assert_eq!(
         resolver.resolve_v4("loop-a.example.com", false).await?,
-        Some(Ipv4Addr::new(198, 51, 100, 99))
+        [Ipv4Addr::new(198, 51, 100, 99)]
     );
     assert_eq!(
         resolver.resolve_v4("d0.example.com", false).await?,
-        Some(Ipv4Addr::new(198, 51, 100, 99))
+        [Ipv4Addr::new(198, 51, 100, 99)]
     );
     Ok(())
 }
@@ -1562,6 +1583,7 @@ fn ip_list_of_message_skips_malformed_records() {
 struct FakeUpstream {
     /// `None` = transport error
     reply: Option<(op::ResponseCode, Option<Ipv4Addr>)>,
+    extra_answers: Vec<rr::RData>,
     truncated: bool,
     delay: std::time::Duration,
     calls: std::sync::atomic::AtomicUsize,
@@ -1578,6 +1600,7 @@ impl FakeUpstream {
     ) -> Self {
         Self {
             reply,
+            extra_answers: vec![],
             truncated: false,
             delay: std::time::Duration::from_millis(delay_ms),
             calls: Default::default(),
@@ -1604,7 +1627,7 @@ impl crate::dns::Client for FakeUpstream {
         "fake".into()
     }
 
-    async fn exchange(&self, msg: &op::Message) -> anyhow::Result<op::Message> {
+    async fn exchange(&self, msg: &op::Message) -> Result<op::Message, DnsError> {
         use std::sync::atomic::Ordering;
         self.calls.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.delay).await;
@@ -1613,7 +1636,7 @@ impl crate::dns::Client for FakeUpstream {
                 .store(w.calls.load(Ordering::SeqCst), Ordering::SeqCst);
         }
         let Some((rcode, ip)) = self.reply else {
-            anyhow::bail!("transport error");
+            return Err(hickory_net::NetError::Timeout.into());
         };
         let mut response = op::Message::response(msg.metadata.id, op::OpCode::Query);
         response.metadata.response_code = rcode;
@@ -1625,8 +1648,131 @@ impl crate::dns::Client for FakeUpstream {
                 rr::RData::A(rr::rdata::A(ip)),
             ));
         }
+        for data in &self.extra_answers {
+            response.add_answer(rr::Record::from_rdata(
+                msg.queries[0].name().clone(),
+                60,
+                data.clone(),
+            ));
+        }
         Ok(response)
     }
+}
+
+#[tokio::test]
+async fn resolve_all_keeps_same_family_alternatives() -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    let first = Ipv4Addr::new(192, 0, 2, 1);
+    let second = Ipv4Addr::new(192, 0, 2, 2);
+    let upstream = Arc::new(FakeUpstream {
+        extra_answers: vec![
+            rr::RData::A(rr::rdata::A(second)),
+            rr::RData::A(rr::rdata::A(first)),
+        ],
+        ..FakeUpstream::new(Some((op::ResponseCode::NoError, Some(first))), 0)
+    });
+    let mut resolver = EnhancedResolver::with_main(vec![upstream.clone()]);
+    resolver.lru_cache =
+        Some(std::sync::RwLock::new(super::ResponseCacheState::new(16)));
+    for _ in 0..2 {
+        let mut ips = resolver.resolve_all("images.test", false).await?;
+        ips.sort_unstable();
+        assert_eq!(ips, [net::IpAddr::V4(first), net::IpAddr::V4(second)]);
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolve_all_keeps_hosts_aliases_and_family_policy() -> anyhow::Result<()> {
+    use crate::app::dns::config::HostValue;
+
+    let v4: net::IpAddr = "192.0.2.1".parse()?;
+    let a: net::IpAddr = "2001:db8::1".parse()?;
+    let b: net::IpAddr = "2001:db8::2".parse()?;
+    let mut hosts = crate::common::trie::StringTrie::new();
+    hosts.insert("media.test", Arc::new(HostValue::Ips(vec![a, v4, b, a])));
+    hosts.insert(
+        "alias.test",
+        Arc::new(HostValue::Domain("media.test".into())),
+    );
+    let mut resolver = EnhancedResolver::with_main(vec![]);
+    resolver.hosts = Some(Arc::new(hosts));
+    resolver.set_ipv6(false);
+    assert_eq!(resolver.resolve_all("alias.test", false).await?, [v4]);
+    resolver.set_ipv6(true);
+    let mut ips = resolver.resolve_all("alias.test", false).await?;
+    ips.sort_unstable();
+    assert_eq!(ips, [v4, a, b]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resolve_all_uses_the_answering_family_and_reports_total_failure()
+-> anyhow::Result<()> {
+    let upstream = FakeUpstream::answer(Ipv4Addr::LOCALHOST, 0);
+    let resolver = EnhancedResolver::with_main(vec![upstream]);
+    resolver.set_ipv6(true);
+    // The A record in the AAAA response is filtered out.
+    assert_eq!(
+        resolver.resolve_all("v4.test", false).await?,
+        [net::IpAddr::V4(Ipv4Addr::LOCALHOST)]
+    );
+
+    let failed =
+        EnhancedResolver::with_main(vec![Arc::new(FakeUpstream::new(None, 0))]);
+    failed.set_ipv6(true);
+    assert!(failed.resolve_all("failed.test", false).await.is_err());
+    Ok(())
+}
+
+/// Answers A queries only; AAAA hangs.
+#[derive(Debug)]
+struct SilentAaaa(Arc<FakeUpstream>);
+
+#[async_trait::async_trait]
+impl crate::dns::Client for SilentAaaa {
+    fn id(&self) -> String {
+        "silent-aaaa".into()
+    }
+
+    async fn exchange(&self, msg: &op::Message) -> Result<op::Message, DnsError> {
+        if msg.queries[0].query_type() == rr::RecordType::AAAA {
+            std::future::pending::<()>().await;
+        }
+        self.0.exchange(msg).await
+    }
+}
+
+#[tokio::test]
+async fn direct_dials_without_waiting_for_a_silent_family() -> anyhow::Result<()> {
+    use crate::{
+        proxy::{OutboundHandler, direct::Handler},
+        session::{Session, SocksAddr},
+    };
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let upstream = FakeUpstream::answer(Ipv4Addr::LOCALHOST, 0);
+    let resolver = Arc::new(EnhancedResolver::with_main(vec![Arc::new(
+        SilentAaaa(upstream),
+    )]));
+    resolver.set_ipv6(true);
+    let sess = Session {
+        destination: SocksAddr::Domain(
+            "images.test".into(),
+            listener.local_addr()?.port(),
+        ),
+        ..Session::default()
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        Handler::new("DIRECT").connect_stream(&sess, resolver.clone()),
+    )
+    .await??;
+    // The winner drops the lookup that is still running.
+    assert!(resolver.pending_lookups.is_empty());
+    Ok(())
 }
 
 fn a_query(name: &str) -> op::Message {
@@ -1657,6 +1803,33 @@ async fn truncated_replies_are_not_cached() -> anyhow::Result<()> {
             assert_eq!(reply.metadata.truncation, truncated);
         }
         assert_eq!(upstream.calls.load(Ordering::SeqCst), calls);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_lookup_keeps_its_reason() -> anyhow::Result<()> {
+    use op::ResponseCode::{NXDomain, ServFail};
+
+    for (reply, code, reason) in [
+        (Some(NXDomain), Some(NXDomain), FailureReason::DnsNoAnswer),
+        (Some(ServFail), Some(ServFail), FailureReason::DnsNoAnswer),
+        (None, None, FailureReason::Timeout),
+    ] {
+        let mut resolver = EnhancedResolver::new_default().await;
+        resolver.main = vec![Arc::new(FakeUpstream::new(
+            reply.map(|code| (code, None)),
+            0,
+        ))];
+        let Err(err) = resolver.resolve_v4("example.test", false).await else {
+            anyhow::bail!("{reply:?}: resolved");
+        };
+        let found = match &err {
+            DnsError::NoRecord { code, .. } => Some(*code),
+            _ => None,
+        };
+        assert_eq!(found, code, "{err}");
+        assert_eq!(FailureReason::of(&std::io::Error::from(err)), reason);
     }
     Ok(())
 }
@@ -1753,18 +1926,15 @@ async fn main_and_fallback_are_queried_concurrently() {
 #[tokio::test]
 async fn domain_matching_is_case_insensitive() {
     let mut resolver = EnhancedResolver::new_default().await;
-    resolver.hosts = Some(Arc::new(
-        crate::app::dns::config::Config::parse_hosts(
-            &std::collections::HashMap::from([(
-                "MyHost.LAN".to_owned(),
-                crate::config::utils::OneOrMany::One("192.168.1.2".to_owned()),
-            )]),
-        )
-        .unwrap(),
-    ));
+    resolver.hosts = Some(Arc::new(crate::app::dns::config::Config::parse_hosts(
+        &std::collections::HashMap::from([(
+            "MyHost.LAN".to_owned(),
+            crate::config::utils::OneOrMany::One("192.168.1.2".to_owned()),
+        )]),
+    )));
     assert_eq!(
         resolver.resolve_v4("myhost.LAN", true).await.unwrap(),
-        Some(Ipv4Addr::new(192, 168, 1, 2))
+        [Ipv4Addr::new(192, 168, 1, 2)]
     );
 
     let mut policy = crate::common::trie::StringTrie::new();
@@ -2109,5 +2279,317 @@ async fn diagnostics_dns_counts_both_failure_paths() -> anyhow::Result<()> {
     assert_eq!(history.len(), 1, "repeated failures share a rate limit");
     assert_eq!(history[0].event_type, "dns.query_failed");
     assert_eq!(history[0].data["reason"], "server_failure");
+    Ok(())
+}
+
+#[derive(Debug)]
+struct TimedOutUpstream;
+
+#[async_trait::async_trait]
+impl crate::dns::Client for TimedOutUpstream {
+    fn id(&self) -> String {
+        "timed-out".into()
+    }
+
+    async fn exchange(&self, _: &op::Message) -> Result<op::Message, DnsError> {
+        Err(hickory_net::NetError::Timeout.into())
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_dns_breaks_down_types_codes_and_upstreams() -> anyhow::Result<()>
+{
+    let stats = |resolver: &EnhancedResolver| {
+        resolver
+            .statistics()
+            .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))
+    };
+
+    // One nameserver times out, the other answers: the attempt failed, the
+    // resolution did not.
+    let resolver = EnhancedResolver::with_main(vec![
+        Arc::new(TimedOutUpstream),
+        FakeUpstream::answer(Ipv4Addr::new(192, 0, 2, 1), 20),
+    ]);
+    resolver.exchange(&a_query("ok.test.")).await?;
+    let s = stats(&resolver)?;
+    assert_eq!((s.queries_by_type.a, s.failures), (1, 0));
+    assert_eq!((s.upstream_attempt_failures, s.timeouts), (1, 0));
+    assert!(s.upstream_duration_ms_p50.is_some());
+    assert!(s.upstream_duration_ms_p95.is_some());
+    let upstream = |name: &str| {
+        s.upstreams
+            .iter()
+            .find(|u| u.name == name)
+            .map(|u| (u.successes, u.failures, u.timeouts, u.success_rate))
+    };
+    assert_eq!(upstream("timed-out"), Some((0, 1, 1, Some(0.0))));
+    assert_eq!(upstream("fake"), Some((1, 0, 0, Some(1.0))));
+
+    // Every nameserver timed out: a failed, timed-out resolution.
+    let resolver = EnhancedResolver::with_main(vec![Arc::new(TimedOutUpstream)]);
+    assert!(resolver.exchange(&a_query("slow.test.")).await.is_err());
+    let s = stats(&resolver)?;
+    assert_eq!(
+        (s.failures, s.timeouts, s.upstream_attempt_failures),
+        (1, 1, 1)
+    );
+
+    // NXDOMAIN is an answer, SERVFAIL a failure.
+    let resolver = EnhancedResolver::with_main(vec![FakeUpstream::rcode(
+        op::ResponseCode::NXDomain,
+        0,
+    )]);
+    resolver
+        .exchange(&query("missing.test.", rr::RecordType::AAAA))
+        .await?;
+    let s = stats(&resolver)?;
+    assert_eq!((s.queries_by_type.aaaa, s.nxdomain, s.failures), (1, 1, 0));
+
+    let resolver = EnhancedResolver::with_main(vec![FakeUpstream::rcode(
+        op::ResponseCode::ServFail,
+        0,
+    )]);
+    resolver
+        .exchange(&query("broken.test.", rr::RecordType::MX))
+        .await?;
+    let s = stats(&resolver)?;
+    assert_eq!((s.queries_by_type.other, s.servfail, s.failures), (1, 1, 1));
+    assert_eq!(s.upstream_attempt_failures, 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn diagnostics_dns_counts_a_nameserver_cut_off_by_the_deadline()
+-> anyhow::Result<()> {
+    let resolver = EnhancedResolver::with_main(vec![FakeUpstream::answer(
+        Ipv4Addr::new(192, 0, 2, 1),
+        60_000,
+    )]);
+    assert!(resolver.exchange(&a_query("hung.test.")).await.is_err());
+    let s = resolver
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    assert_eq!((s.failures, s.timeouts), (1, 1));
+    let upstream = s
+        .upstreams
+        .first()
+        .map(|u| (u.successes, u.failures, u.timeouts));
+    assert_eq!(upstream, Some((0, 1, 1)));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn diagnostics_dns_ignores_a_nameserver_dropped_for_a_late_winner()
+-> anyhow::Result<()> {
+    let ip = Ipv4Addr::new(192, 0, 2, 1);
+    let resolver = EnhancedResolver::with_main(vec![
+        FakeUpstream::answer(ip, 60_000),
+        FakeUpstream::answer(ip, 9_950),
+    ]);
+    resolver.exchange(&a_query("late.test.")).await?;
+    let s = resolver
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    // Both share the id "fake", and so a row.
+    let rows: Vec<_> = s
+        .upstreams
+        .iter()
+        .map(|u| (u.successes, u.failures, u.timeouts))
+        .collect();
+    assert_eq!(rows, [(1, 0, 0)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_dns_counts_shared_policy_nameservers_per_resolver()
+-> anyhow::Result<()> {
+    let shared = FakeUpstream::answer(Ipv4Addr::new(192, 0, 2, 1), 0);
+    let mut domains = crate::common::trie::StringTrie::new();
+    domains.insert("corp.test", Arc::new(vec![shared.clone() as _]));
+    let main = EnhancedResolver::with_main(vec![shared.clone()]);
+    let mut provider = EnhancedResolver::with_main(vec![]);
+    provider.policy = vec![super::Policy::Domains(domains)];
+
+    provider.exchange(&a_query("corp.test.")).await?;
+    assert_eq!(shared.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let s = main
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    assert_eq!(s.queries, 0);
+    assert_eq!(s.upstreams.first().map(|u| u.successes), Some(0));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn nameserver_connect_timeouts_stay_typed() -> anyhow::Result<()> {
+    for net in [DNSNetMode::Tcp, DNSNetMode::DoT, DNSNetMode::DoH] {
+        let mut proxy = crate::proxy::mocks::MockDummyOutboundHandler::new();
+        proxy
+            .expect_connect_stream()
+            .returning(|_, _| Err(std::io::ErrorKind::TimedOut.into()));
+        let client = DnsClient::new_client(Opts {
+            father: None,
+            host: url::Host::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+            port: 53,
+            net: net.clone(),
+            path: None,
+            iface: None,
+            default_iface: None,
+            proxy: "mock".to_owned(),
+            outbounds: Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::from([(
+                    "mock".to_owned(),
+                    Arc::new(proxy) as _,
+                )]),
+            )),
+            ecs: None,
+            fw_mark: None,
+            rule_dispatch: None,
+        })
+        .await?;
+        let Err(err) = client.exchange(&a_query("example.test.")).await else {
+            anyhow::bail!("{net}: connected");
+        };
+        assert_eq!(
+            FailureReason::of(&err),
+            FailureReason::Timeout,
+            "{net}: {err:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn diagnostics_dns_keeps_different_nameservers_apart() -> anyhow::Result<()> {
+    use crate::app::dns::config::{NameServerPolicy, PolicyMatcher};
+
+    let (mut config, _) = make_proxy_nameserver_config();
+    let doh = |path: &str, proxy: Option<&str>| NameServer {
+        net: DNSNetMode::DoH,
+        host: url::Host::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+        port: 443,
+        path: Some(path.to_owned()),
+        interface: None,
+        proxy: proxy.map(str::to_owned),
+    };
+    let first = doh("/first-secret", None);
+    config.nameserver = vec![
+        first.clone(),
+        doh("/second-secret", None),
+        doh("/first-secret", Some("auto")),
+    ];
+    // The same nameserver again: no row of its own.
+    config.nameserver_policy = vec![NameServerPolicy {
+        matcher: PolicyMatcher::Domains(vec!["corp.test".to_owned()]),
+        nameservers: vec![first],
+    }];
+    let dir = tempfile::tempdir()?;
+    let resolver = EnhancedResolver::new(
+        config,
+        ThreadSafeCacheFile::new(
+            &dir.path().join("cache.db").to_string_lossy(),
+            false,
+        ),
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let s = resolver
+        .statistics()
+        .ok_or_else(|| anyhow::anyhow!("missing DNS statistics"))?;
+    let rows: Vec<_> = s
+        .upstreams
+        .iter()
+        .map(|u| (u.name.as_str(), u.proxy.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("DoH#192.0.2.1:443", None),
+            ("DoH#192.0.2.1:443 (2)", None),
+            ("DoH#192.0.2.1:443 (3)", Some("auto")),
+        ]
+    );
+    let json = serde_json::to_string(&s)?;
+    assert!(!json.contains("secret"), "{json}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn proxied_nameservers_find_the_proxy_with_the_proxy_nameserver()
+-> anyhow::Result<()> {
+    let names = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let names_port = names.local_addr()?.port();
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let answer = async {
+        let mut buf = [0; 512];
+        loop {
+            let (len, from) = names.recv_from(&mut buf).await?;
+            let query = op::Message::from_vec(&buf[..len])?;
+            let mut reply =
+                crate::app::dns::helper::build_dns_response_message(&query, true);
+            for query in &query.queries {
+                reply.add_answer(rr::Record::from_rdata(
+                    query.name().clone(),
+                    60,
+                    rr::RData::A(rr::rdata::A(Ipv4Addr::LOCALHOST)),
+                ));
+            }
+            names.send_to(&reply.to_vec()?, from).await?;
+        }
+    };
+
+    let outbound: crate::proxy::AnyOutboundHandler =
+        Arc::new(crate::proxy::socks::outbound::Handler::new(
+            crate::proxy::socks::outbound::HandlerOptions {
+                name: "p".into(),
+                server: "proxy.invalid".into(),
+                port: proxy.local_addr()?.port(),
+                ..Default::default()
+            },
+        ));
+    let nameserver = |net, host: [u8; 4], port, proxy: Option<&str>| NameServer {
+        net,
+        host: url::Host::Ipv4(host.into()),
+        port,
+        path: None,
+        interface: None,
+        proxy: proxy.map(str::to_owned),
+    };
+    let udp = |port| nameserver(DNSNetMode::Udp, [127, 0, 0, 1], port, None);
+    let resolver = EnhancedResolver::new(
+        Config {
+            default_nameserver: vec![udp(9)],
+            proxy_server_nameserver: Some(vec![udp(names_port)]),
+            nameserver: vec![nameserver(
+                DNSNetMode::Tcp,
+                [192, 0, 2, 53],
+                53,
+                Some("p"),
+            )],
+            ..Default::default()
+        },
+        ThreadSafeCacheFile::new("", false),
+        None,
+        Arc::new(tokio::sync::RwLock::new(
+            [("p".to_owned(), outbound)].into(),
+        )),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    tokio::select! {
+        result = answer => return result,
+        result = resolver.resolve("example.com", false) => {
+            anyhow::bail!("ended before the proxy was dialed: {result:?}")
+        }
+        accepted = proxy.accept() => accepted?,
+    };
     Ok(())
 }

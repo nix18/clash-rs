@@ -11,7 +11,6 @@ use crate::Error;
 
 pub(crate) struct TunRunner {
     inner: Tun<ClashHost>,
-    #[cfg(test)]
     pub(super) host: ClashHost,
     #[cfg(test)]
     activation: tokio::sync::Mutex<()>,
@@ -20,12 +19,15 @@ pub(crate) struct TunRunner {
 impl TunRunner {
     pub(super) fn with_host(cfg: TunOptions, host: ClashHost) -> Self {
         Self {
-            #[cfg(test)]
             host: host.clone(),
             #[cfg(test)]
             activation: tokio::sync::Mutex::new(()),
             inner: Tun::new(cfg, host),
         }
+    }
+
+    pub(crate) async fn activate_bindings(&self) {
+        self.host.activate_bindings().await;
     }
 
     pub(crate) async fn start(&self) -> Result<(), Error> {
@@ -149,7 +151,9 @@ async fn start_test_controller(
         None,
     );
     let start = tokio::spawn(async move {
-        crate::start_controller_and_activate(&api, &components).await
+        crate::start_controller_and_activate(&api, &components)
+            .await
+            .map(drop)
     });
     let client = reqwest::Client::builder().no_proxy().build()?;
     tokio::time::timeout(Duration::from_secs(5), async {

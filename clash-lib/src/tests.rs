@@ -1,4 +1,6 @@
-use crate::{Config, Options, StartupOverrides, shutdown, start_scaffold};
+use crate::{
+    Config, Options, StartupOverrides, runner::Runner, shutdown, start_scaffold,
+};
 use std::{sync::Once, thread, time::Duration};
 
 static INIT: Once = Once::new();
@@ -135,8 +137,8 @@ async fn stopped_components_do_not_listen_again() -> anyhow::Result<()> {
         }
         // Looks right after the listener task is spawned.
         let (restarted, listeners) =
-            tokio::join!(manager.restart(), manager.get_listeners());
-        restarted?;
+            tokio::join!(manager.start(), manager.get_listeners());
+        assert!(restarted.is_empty(), "{restarted:?}");
         assert_eq!(listeners.len(), 1);
         assert_ne!(listeners[0].active, stopped);
     }
@@ -216,13 +218,9 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     crate::setup_default_crypto_provider();
-    let free_port = || {
-        TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    };
+    // Below the ephemeral ports, which tests running in parallel bind.
+    let mut free_ports = (23000..24000)
+        .filter(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok());
     // Binding the port to probe it could keep the listener from starting.
     let listening = async |port: u16| {
         tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -230,7 +228,9 @@ async fn shutdown_does_not_wait_for_a_stalled_inbound_provider() {
             .is_ok()
     };
     let cwd = tempfile::tempdir().unwrap();
-    let (api, candidate) = (free_port(), free_port());
+    let (Some(api), Some(candidate)) = (free_ports.next(), free_ports.next()) else {
+        panic!("no free ports");
+    };
     // Providers load one after another, in no set order. The first
     // download gets a listener at once; the second waits to be released.
     let listeners = format!(
@@ -547,7 +547,7 @@ async fn reload_rebinds_the_connections_of_earlier_configs() -> anyhow::Result<(
         interface.as_ref().map(|iface| iface.name.clone())
     };
 
-    let first = load("mode: rule", None).await?;
+    let mut first = load("mode: rule", None).await?;
     first.apply_runtime_settings().await;
     let bound = format!("interface: '{name}'");
     let other_instance = load(&bound, None).await?;
@@ -555,13 +555,241 @@ async fn reload_rebinds_the_connections_of_earlier_configs() -> anyhow::Result<(
     let second = load(&bound, Some(&first)).await?;
     assert_eq!(used(&first).await, None, "not active yet");
 
-    second.apply_runtime_settings().await;
+    struct DelayedShutdown(tokio::sync::Notify);
+    impl crate::runner::Runner for DelayedShutdown {
+        fn start(&self) -> futures::future::BoxFuture<'_, Vec<String>> {
+            Box::pin(async { Vec::new() })
+        }
+
+        fn shutdown(&self) {}
+
+        fn join(&self) -> futures::future::BoxFuture<'_, ()> {
+            Box::pin(self.0.notified())
+        }
+    }
+    let listener = std::sync::Arc::new(DelayedShutdown(tokio::sync::Notify::new()));
+    first.dns_listener = listener.clone();
+    let mut switch = std::pin::pin!(second.replace_listeners(&first));
+    assert!(futures::poll!(&mut switch).is_pending());
+    assert_eq!(used(&first).await, None, "old inbounds are still accepting");
+    listener.0.notify_one();
+    assert!(switch.await.is_empty());
     assert_eq!(used(&first).await.as_ref(), Some(&name));
     assert_eq!(used(&second).await.as_ref(), Some(&name));
 
-    let third = load("mode: rule", Some(&second)).await?;
+    let third = load(
+        "tun: {enable: true, auto-detect-interface: false, dns-hijack: false}",
+        Some(&second),
+    )
+    .await?;
+    // The replacement can already forward while the old listeners drain.
+    assert_eq!(used(&third).await.as_ref(), Some(&name));
+    for network in [crate::session::Network::Tcp, crate::session::Network::Udp] {
+        let mut session = crate::session::Session {
+            typ: crate::session::Type::Tun,
+            network,
+            iface: third.default_interface.read().await.clone(),
+            ..Default::default()
+        };
+        crate::app::dispatcher::route_session(
+            &mut session,
+            crate::config::def::RunMode::Direct,
+            &third.router,
+            third.dispatcher.default_interface(),
+            None,
+        )
+        .await;
+        assert!(
+            session.iface.is_none(),
+            "replacement inherited the old interface"
+        );
+    }
+    second.stop_listeners().await;
     third.apply_runtime_settings().await;
     assert_eq!(used(&first).await, None);
     assert_eq!(used(&other_instance).await.as_ref(), Some(&name));
+    Ok(())
+}
+
+/// Binds the same local port for TCP and UDP.
+pub(crate) async fn bind_tcp_and_udp()
+-> anyhow::Result<(tokio::net::TcpListener, tokio::net::UdpSocket)> {
+    // Windows reserves port ranges per protocol, and its ephemeral TCP ports
+    // are near-sequential, so pick random ports below that range.
+    let mut attempts_left = 50;
+    loop {
+        let addr = ("127.0.0.1", rand::random_range(20000..32000));
+        let bound = async {
+            anyhow::Ok((
+                tokio::net::TcpListener::bind(addr).await?,
+                tokio::net::UdpSocket::bind(addr).await?,
+            ))
+        };
+        match bound.await {
+            Err(_) if attempts_left > 0 => attempts_left -= 1,
+            bound => return bound,
+        }
+    }
+}
+
+/// Clients of these inbounds share the listening UDP socket.
+#[cfg(feature = "shadowsocks")]
+#[tokio::test]
+async fn stopping_listeners_frees_udp_ports_in_use() -> anyhow::Result<()> {
+    use crate::proxy::hysteria2::outbound::Handler;
+    use std::{net::UdpSocket, sync::Arc};
+
+    crate::setup_default_crypto_provider();
+    let cwd = tempfile::tempdir()?;
+    let ss = bind_tcp_and_udp().await?.0.local_addr()?;
+    let hy2 = bind_tcp_and_udp().await?.0.local_addr()?;
+    let create = async || {
+        let config = Config::Str(format!(
+            "listeners:
+  - {{name: ss, type: shadowsocks, listen: 127.0.0.1, port: {}, udp: true,
+     cipher: aes-128-gcm, password: p}}
+  - {{name: hy2, type: hysteria2, listen: 127.0.0.1, port: {}, password: p}}",
+            ss.port(),
+            hy2.port()
+        ))
+        .try_parse()?;
+        super::create_components(cwd.path().into(), "cache.db", config, None).await
+    };
+    let connect = async |port: u16| {
+        let config: crate::config::internal::proxy::OutboundHysteria2 =
+            serde_yaml::from_str(&format!(
+                "{{name: c, server: 127.0.0.1, port: {port}, password: p, \
+                 skip-cert-verify: true}}"
+            ))?;
+        let client = Handler::try_from(config)?
+            .new_authed_connection(
+                &Default::default(),
+                Arc::new(crate::app::dns::MockClashResolver::new()),
+            )
+            .await?;
+        anyhow::Ok(client)
+    };
+
+    let old = create().await?;
+    assert_eq!(old.start_listeners().await, [""; 0]);
+    let _client = connect(hy2.port()).await?;
+    // A client that gets no replies takes the longest to close.
+    let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    let relay_port = relay.local_addr()?.port();
+    let forward = async {
+        let mut buf = [0; 2048];
+        loop {
+            let (len, from) = relay.recv_from(&mut buf).await?;
+            if from != hy2 {
+                relay.send_to(&buf[..len], hy2).await?;
+            }
+        }
+    };
+    tokio::select! {
+        result = forward => return result,
+        _ = connect(relay_port) => anyhow::bail!("connected without replies"),
+        () = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
+    old.stop_listeners().await;
+    for port in [ss, hy2] {
+        UdpSocket::bind(port)?;
+    }
+
+    let new = create().await?;
+    assert_eq!(new.start_listeners().await, [""; 0]);
+    tokio::time::timeout(Duration::from_secs(5), connect(hy2.port())).await??;
+    new.stop_listeners().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reload_reports_failures_and_ends_old_api_connections() -> anyhow::Result<()>
+{
+    use futures::StreamExt;
+    use reqwest::StatusCode;
+    use std::net::TcpListener;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    crate::setup_default_crypto_provider();
+    let cwd = tempfile::tempdir()?;
+    let blocker = TcpListener::bind("127.0.0.1:0")?;
+    let taken = blocker.local_addr()?;
+    let api = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let config = |controller: std::net::SocketAddr, secret: &str| {
+        serde_json::json!({
+            "external-controller": controller.to_string(),
+            "secret": secret,
+        })
+    };
+    let token = tokio_util::sync::CancellationToken::new();
+    let (log_tx, _) = tokio::sync::broadcast::channel(16);
+    let instance = tokio::spawn(super::start(
+        Config::Str(config(api, "old").to_string()).try_parse()?,
+        cwd.path().to_string_lossy().into_owned(),
+        None,
+        log_tx,
+        token.clone(),
+        StartupOverrides::default(),
+    ));
+    // A reload closes the connection that asked for it, maybe only after the
+    // client has reused it.
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()?;
+    let configs = format!("http://{api}/configs");
+    let get = async |secret: &str| {
+        let response = client.get(&configs).bearer_auth(secret).send().await?;
+        reqwest::Result::Ok(response.status())
+    };
+    let reload = async |config: serde_json::Value| {
+        let body = serde_json::json!({"payload": config.to_string()});
+        let response = client
+            .put(&configs)
+            .bearer_auth("old")
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await?;
+        anyhow::Ok((response.status(), response.text().await?))
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while get("old").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+
+    // Neither address can be bound: the API stays where it was.
+    let mut broken = config(taken, "old");
+    broken["mixed-port"] = taken.port().into();
+    broken["bind-address"] = "127.0.0.1".into();
+    broken["external-controller-cors"] =
+        serde_json::json!({"allow-origins": ["https://new.test"]});
+    let (status, message) = reload(broken).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    for part in ["MIXED-IN", "TCP API server"] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert_eq!(get("old").await?, StatusCode::OK);
+    let request = client.get(&configs).bearer_auth("old");
+    let response = request.header("origin", "https://new.test").send().await?;
+    assert_eq!(
+        response.headers()["access-control-allow-origin"],
+        "https://new.test"
+    );
+
+    let mut request = format!("ws://{api}/logs").into_client_request()?;
+    request
+        .headers_mut()
+        .insert("authorization", "Bearer old".try_into()?);
+    let (socket, _) = tokio_tungstenite::connect_async(request).await?;
+    let (status, message) = reload(config(api, "new")).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{message}");
+    tokio::time::timeout(Duration::from_secs(5), socket.count()).await?;
+    assert_eq!(get("old").await?, StatusCode::UNAUTHORIZED);
+    assert_eq!(get("new").await?, StatusCode::OK);
+
+    token.cancel();
+    instance.await??;
     Ok(())
 }
