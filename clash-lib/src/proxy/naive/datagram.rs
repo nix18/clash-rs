@@ -2,10 +2,7 @@ use std::sync::Arc;
 
 use super::CachedEngine;
 use tokio::sync::mpsc;
-use tokio_util::{
-    sync::{CancellationToken, DropGuard},
-    task::AbortOnDropHandle,
-};
+use tokio_util::task::AbortOnDropHandle;
 use wind_core::udp::{UdpPacket as WindPacket, UdpStream};
 
 use crate::{
@@ -17,8 +14,6 @@ pub(super) fn new_datagram(
     engine: Arc<CachedEngine>,
     sess: &Session,
     deadline: tokio::time::Instant,
-    cancel: CancellationToken,
-    shutdown: Arc<DropGuard>,
 ) -> ChannelDatagram<WindPacket, WindPacket> {
     let (tx, send_rx) = mpsc::channel(32);
     let (recv_tx, rx) = mpsc::channel(32);
@@ -27,14 +22,13 @@ pub(super) fn new_datagram(
             tx: recv_tx.clone(),
             rx: send_rx,
         };
-        tokio::select! {
-            result = engine.outbound.handle_udp_with_deadline(udp, Some(deadline)) => {
-                if let Err(error) = result {
-                    engine.dial_failed();
-                    tracing::debug!("Naive UDP session ended: {error}");
-                }
-            }
-            _ = cancel.cancelled() => {}
+        if let Err(error) = engine
+            .outbound
+            .handle_udp_with_deadline(udp, Some(deadline))
+            .await
+        {
+            engine.dial_failed();
+            tracing::debug!("Naive UDP session ended: {error}");
         }
         // Publish any failure before the caller sees the receive channel
         // close.
@@ -60,5 +54,5 @@ pub(super) fn new_datagram(
         },
         move |packet| Some(udp_reply(packet, local_addr.clone())),
     )
-    .with_guard((task, shutdown))
+    .with_guard(task)
 }
