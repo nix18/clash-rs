@@ -650,4 +650,182 @@ rules:
         replacement.statistics_manager.stop().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn active_http_connect_and_socks5_streams_do_not_pin_replaced_runtime_components()
+    -> anyhow::Result<()> {
+        use hyper_util::rt::TokioIo;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
+
+        crate::setup_default_crypto_provider();
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let echo_addr = echo_listener.local_addr()?;
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cwd = tempfile::tempdir()?;
+        let yaml = r#"
+mixed-port: 0
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  respect-rules: true
+  nameserver:
+    - 192.0.2.53
+proxies:
+  - name: node-a
+    type: anytls
+    server: 192.0.2.10
+    port: 443
+    password: secret
+proxy-groups:
+  - name: Proxy
+    type: select
+    proxies:
+      - DIRECT
+      - node-a
+rules:
+  - MATCH,Proxy
+"#;
+        let cfg1 = crate::Config::Str(yaml.to_owned()).try_parse()?;
+        let old = Arc::new(
+            create_components(cwd.path().into(), "cache.db", cfg1, None).await?,
+        );
+
+        let weak_components = Arc::downgrade(&old);
+        let weak_outbounds = Arc::downgrade(&old.outbound_manager);
+        let weak_resolver = Arc::downgrade(&old.dns_resolver);
+        let weak_router = Arc::downgrade(&old.router);
+        let weak_dispatcher = Arc::downgrade(&old.dispatcher);
+        let weak_inbounds = Arc::downgrade(&old.inbound_manager);
+
+        let authenticator: auth::ThreadSafeAuthenticator =
+            Arc::new(auth::PlainAuthenticator::new(vec![]));
+
+        // 1) Open an HTTP CONNECT tunnel routed through the `Proxy` group.
+        let (mut http_client, http_server) = tokio::io::duplex(4096);
+        let http_task = tokio::spawn(crate::proxy::http::handle_http(
+            TokioIo::new(Box::new(http_server) as crate::proxy::AnyStream),
+            "127.0.0.1:40001".parse()?,
+            old.dispatcher.clone(),
+            authenticator.clone(),
+            None,
+        ));
+        http_client
+            .write_all(
+                format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            http_client.read_exact(&mut byte).await?;
+            resp.push(byte[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200"),
+            "unexpected CONNECT response: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        http_client.write_all(b"ping1").await?;
+        let mut echoed = [0u8; 5];
+        http_client.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"ping1");
+
+        // 2) Open a SOCKS5 CONNECT tunnel routed through the `Proxy` group.
+        let socks_pair = TcpListener::bind("127.0.0.1:0").await?;
+        let socks_pair_addr = socks_pair.local_addr()?;
+        let (mut socks_client, socks_server) =
+            tokio::try_join!(TcpStream::connect(socks_pair_addr), async {
+                Ok::<_, std::io::Error>(socks_pair.accept().await?.0)
+            })?;
+        let socks_dispatcher = old.dispatcher.clone();
+        let socks_src = "127.0.0.1:40002".parse()?;
+        let socks_task = tokio::spawn(async move {
+            let mut sess = crate::session::Session {
+                network: crate::session::Network::Tcp,
+                typ: crate::session::Type::Socks5,
+                source: socks_src,
+                ..Default::default()
+            };
+            let _ = crate::proxy::socks::inbound::handle_tcp(
+                &mut sess,
+                socks_server,
+                socks_dispatcher,
+                authenticator,
+            )
+            .await;
+        });
+        socks_client.write_all(&[0x05, 0x01, 0x00]).await?;
+        let mut method_reply = [0u8; 2];
+        socks_client.read_exact(&mut method_reply).await?;
+        assert_eq!(method_reply, [0x05, 0x00]);
+        let port_be = echo_addr.port().to_be_bytes();
+        socks_client
+            .write_all(&[
+                0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, port_be[0], port_be[1],
+            ])
+            .await?;
+        let mut connect_reply = [0u8; 10];
+        socks_client.read_exact(&mut connect_reply).await?;
+        assert_eq!(connect_reply[1], 0x00);
+        socks_client.write_all(b"ping1").await?;
+        socks_client.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"ping1");
+
+        // Hot-reload while both tunnels remain open and active.
+        let cfg2 = crate::Config::Str(yaml.to_owned()).try_parse()?;
+        let replacement = Arc::new(
+            create_components(cwd.path().into(), "cache.db", cfg2, Some(&old))
+                .await?,
+        );
+        replacement.replace_listeners(&old).await;
+        old.events.revoke();
+        drop(old);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while weak_components.strong_count() > 0
+                || weak_outbounds.strong_count() > 0
+                || weak_resolver.strong_count() > 0
+                || weak_router.strong_count() > 0
+                || weak_dispatcher.strong_count() > 0
+                || weak_inbounds.strong_count() > 0
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+
+        // Both tunnels must remain operational after the old components drop.
+        http_client.write_all(b"ping2").await?;
+        http_client.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"ping2");
+
+        socks_client.write_all(b"ping2").await?;
+        socks_client.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, b"ping2");
+
+        drop(http_client);
+        drop(socks_client);
+        tokio::time::timeout(Duration::from_secs(3), http_task).await??;
+        tokio::time::timeout(Duration::from_secs(3), socks_task).await??;
+        echo_task.abort();
+        replacement.stop_listeners().await;
+        replacement.statistics_manager.stop().await;
+        Ok(())
+    }
 }

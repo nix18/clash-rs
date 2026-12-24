@@ -145,9 +145,10 @@ pub async fn handle_tcp(
     dispatcher: Arc<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
 ) -> io::Result<()> {
-    let result = serve(sess, s, dispatcher.clone(), authenticator).await;
+    let stats = dispatcher.statistics_manager();
+    let result = serve(sess, s, dispatcher, authenticator).await;
     if let Err(err) = &result {
-        dispatcher.record_failed_connection(sess, err);
+        stats.record_failed_connection(sess, err);
     }
     result
 }
@@ -229,12 +230,9 @@ async fn serve(
                 s.peer_addr()?.ip(),
             ));
 
-            let dispatcher_cloned = dispatcher.clone();
-
             tokio::spawn(async move {
-                let handle = dispatcher_cloned
-                    .dispatch_datagram(sess, Box::new(udp))
-                    .await;
+                let handle = dispatcher.dispatch_datagram(sess, Box::new(udp)).await;
+                drop(dispatcher);
                 close_listener.await.ok();
                 handle.send(0).ok();
             });

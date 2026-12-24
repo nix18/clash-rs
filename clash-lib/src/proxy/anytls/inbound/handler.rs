@@ -166,7 +166,7 @@ impl Inbound {
             };
             let dispatcher = self.dispatcher.clone();
             tokio::spawn(async move {
-                let handled = handle_stream(stream, sess, &dispatcher, revoked);
+                let handled = handle_stream(stream, sess, dispatcher, revoked);
                 if let Err(err) = handled.await {
                     debug!("anytls inbound stream from {src_addr} failed: {err}");
                 }
@@ -180,7 +180,7 @@ impl Inbound {
 async fn handle_stream(
     mut stream: AnyStream,
     mut sess: Session,
-    dispatcher: &Dispatcher,
+    dispatcher: Arc<Dispatcher>,
     revoked: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let request = read_request(&mut stream, &sess);
@@ -193,9 +193,11 @@ async fn handle_stream(
 
     if let Some(codec) = udp {
         let datagram = FramedDatagram::new(stream, codec, "anytls inbound");
+        let session = dispatcher.datagram_session(sess, Box::new(datagram), None);
+        drop(dispatcher);
         // Its packets may go to new destinations, so it ends with the user.
         tokio::select! {
-            () = dispatcher.datagram_session(sess, Box::new(datagram), None) => {}
+            () = session => {}
             () = revoked => {}
         }
     } else {

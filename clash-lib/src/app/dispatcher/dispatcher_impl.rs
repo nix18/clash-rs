@@ -89,12 +89,8 @@ impl Debug for Dispatcher {
 }
 
 impl Dispatcher {
-    pub(crate) fn record_failed_connection(
-        &self,
-        sess: &Session,
-        error: &(dyn std::error::Error + 'static),
-    ) {
-        self.manager.record_failed_connection(sess, error);
+    pub(crate) fn statistics_manager(&self) -> Arc<Manager> {
+        self.manager.clone()
     }
 
     pub(crate) fn new(options: DispatcherOptions) -> Self {
@@ -163,16 +159,32 @@ impl Dispatcher {
     }
 
     #[instrument(skip(self, sess, lhs))]
-    pub async fn dispatch_stream(&self, sess: Session, lhs: AnyStream) {
+    pub async fn dispatch_stream(self: Arc<Self>, sess: Session, lhs: AnyStream) {
         self.dispatch_stream_to(sess, lhs, None).await;
     }
 
     pub(crate) async fn dispatch_stream_to(
-        &self,
+        self: Arc<Self>,
         mut sess: Session,
         mut lhs: AnyStream,
         proxy: Option<&str>,
     ) {
+        let prepared = self.prepare_stream(&mut sess, &mut lhs, proxy).await;
+        // Release the dispatcher (along with its router, outbound manager and
+        // DNS resolver) before entering the bidirectional relay so long-lived
+        // connections do not pin replaced configurations across reloads.
+        drop(self);
+        if let Some(prepared) = prepared {
+            relay_stream(lhs, sess, prepared).await;
+        }
+    }
+
+    async fn prepare_stream(
+        &self,
+        sess: &mut Session,
+        lhs: &mut AnyStream,
+        proxy: Option<&str>,
+    ) -> Option<PreparedStream> {
         sess.connect_diagnostics.record_event_once(
             ConnectStageName::InboundReceived,
             crate::session::ConnectStageOutcome::Success,
@@ -189,20 +201,20 @@ impl Dispatcher {
                         diagnostic_started,
                         &err,
                     );
-                    self.manager.record_failed_connection(&sess, &err);
+                    self.manager.record_failed_connection(sess, &err);
                     debug!("failed to resolve destination {}", sess);
-                    return;
+                    return None;
                 }
             };
         sess.connect_diagnostics
             .record_success(ConnectStageName::TargetResolution, diagnostic_started);
 
-        sess.destination = dest.clone();
+        sess.destination = dest;
 
         let mode = self.get_mode();
         let routing_started = std::time::Instant::now();
         let Some((outbound_name, handler, rule)) = select_outbound(
-            &mut sess,
+            sess,
             mode,
             &self.router,
             &self.outbound_manager,
@@ -217,8 +229,8 @@ impl Dispatcher {
                 routing_started,
                 &err,
             );
-            self.manager.record_failed_connection(&sess, &err);
-            return;
+            self.manager.record_failed_connection(sess, &err);
+            return None;
         };
         sess.connect_diagnostics
             .record_success(ConnectStageName::RouteSelection, routing_started);
@@ -226,7 +238,7 @@ impl Dispatcher {
         sess.quality_run = self.manager.proxy_quality().run();
         sess.record_proxy_attempt(handler.as_ref());
         let connect = handler
-            .connect_stream(&sess, self.resolver.clone())
+            .connect_stream(sess, self.resolver.clone())
             .instrument(
                 info_span!("connect_stream", outbound_name = outbound_name,),
             );
@@ -243,93 +255,22 @@ impl Dispatcher {
                     sess.clone(),
                     rule.map(|r| r.matcher()),
                 );
-                match copy_bidirectional(
-                    lhs,
-                    rhs.io,
+                Some(PreparedStream {
+                    rhs: rhs.io,
                     tracker,
                     closed,
-                    self.tcp_buffer_size,
-                    Duration::from_secs(10),
-                    Duration::from_secs(10),
-                )
-                .instrument(info_span!(
-                    "copy_bidirectional",
-                    outbound_name = outbound_name,
-                ))
-                .await
-                {
-                    Ok((up, down)) => {
-                        debug!(
-                            "connection {} closed with {} bytes up, {} bytes down",
-                            sess, up, down
-                        );
-                    }
-                    Err(err) => match err {
-                        crate::app::dispatcher::relay::CopyBidirectionalError::LeftClosed(
-                            err,
-                        ) => match err.kind() {
-                            std::io::ErrorKind::UnexpectedEof
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe => {
-                                debug!(
-                                    "connection {} closed with error {} by local",
-                                    sess, err
-                                );
-                            }
-                            _ => {
-                                warn!(
-                                    "connection {} closed with error {} by local",
-                                    sess, err
-                                );
-                            }
-                        },
-                        crate::app::dispatcher::relay::CopyBidirectionalError::RightClosed(
-                            err,
-                        ) => match err.kind() {
-                            std::io::ErrorKind::UnexpectedEof
-                            | std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::BrokenPipe => {
-                                debug!(
-                                    "connection {} closed with error {} by remote",
-                                    sess, err
-                                );
-                            }
-                            _ => {
-                                warn!(
-                                    "connection {} closed with error {} by remote",
-                                    sess, err
-                                );
-                            }
-                        },
-                        crate::app::dispatcher::relay::CopyBidirectionalError::Other(err) => {
-                            match err.kind() {
-                                std::io::ErrorKind::UnexpectedEof
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::BrokenPipe => {
-                                    debug!(
-                                        "connection {} closed with error {}",
-                                        sess, err
-                                    );
-                                }
-                                _ => {
-                                    warn!(
-                                        "connection {} closed with error {}",
-                                        sess, err
-                                    );
-                                }
-                            }
-                        }
-                    },
-                }
+                    outbound_name,
+                    tcp_buffer_size: self.tcp_buffer_size,
+                })
             }
             Err(err) => {
                 warn!(
                     "failed to establish remote connection {}, error: {}",
                     sess, err
                 );
-                let failure = self.manager.record_failed_connection(&sess, &err);
+                let failure = self.manager.record_failed_connection(sess, &err);
                 self.dial_failures.record(
-                    &sess,
+                    sess,
                     &outbound_name,
                     rule.map(|r| r.matcher()),
                     &err,
@@ -338,6 +279,7 @@ impl Dispatcher {
                 if let Err(e) = lhs.shutdown().await {
                     warn!("error closing local connection {}: {}", sess, e)
                 }
+                None
             }
         }
     }
@@ -832,15 +774,22 @@ async fn connect_udp_association(
     };
     debug!("{} outbound datagram connected", sess);
 
-    let rule = rule
-        .as_ref()
-        .and_then(|(router, index)| router.rule_at(*index));
-    let (tracker, closed) = Tracker::new(
-        outbound.chain,
-        manager,
-        sess.clone(),
-        rule.map(|r| r.matcher()),
-    );
+    let (tracker, closed) = {
+        let rule_entry = rule
+            .as_ref()
+            .and_then(|(router, index)| router.rule_at(*index));
+        Tracker::new(
+            outbound.chain,
+            manager,
+            sess.clone(),
+            rule_entry.map(|r| r.matcher()),
+        )
+    };
+    // Release the outbound handler and router before relaying so a long-lived
+    // UDP association does not pin replaced configurations across reloads.
+    drop(handler);
+    drop(rule);
+    drop(dial_failures);
 
     let (remote_w, remote_r) = outbound.io.split();
     tokio::select! {
@@ -849,6 +798,87 @@ async fn connect_udp_association(
         _ = relay_udp_session(
             remote_w, remote_r, forwarder, replies, sess, activity, tracker,
         ) => {}
+    }
+}
+
+struct PreparedStream {
+    rhs: AnyStream,
+    tracker: Tracker,
+    closed: tokio::sync::oneshot::Receiver<()>,
+    outbound_name: String,
+    tcp_buffer_size: usize,
+}
+
+async fn relay_stream(lhs: AnyStream, sess: Session, prepared: PreparedStream) {
+    let PreparedStream {
+        rhs,
+        tracker,
+        closed,
+        outbound_name,
+        tcp_buffer_size,
+    } = prepared;
+    match copy_bidirectional(
+        lhs,
+        rhs,
+        tracker,
+        closed,
+        tcp_buffer_size,
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+    )
+    .instrument(info_span!(
+        "copy_bidirectional",
+        outbound_name = outbound_name,
+    ))
+    .await
+    {
+        Ok((up, down)) => {
+            debug!(
+                "connection {} closed with {} bytes up, {} bytes down",
+                sess, up, down
+            );
+        }
+        Err(err) => match err {
+            crate::app::dispatcher::relay::CopyBidirectionalError::LeftClosed(
+                err,
+            ) => match err.kind() {
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe => {
+                    debug!("connection {} closed with error {} by local", sess, err);
+                }
+                _ => {
+                    warn!("connection {} closed with error {} by local", sess, err);
+                }
+            },
+            crate::app::dispatcher::relay::CopyBidirectionalError::RightClosed(
+                err,
+            ) => match err.kind() {
+                std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe => {
+                    debug!(
+                        "connection {} closed with error {} by remote",
+                        sess, err
+                    );
+                }
+                _ => {
+                    warn!("connection {} closed with error {} by remote", sess, err);
+                }
+            },
+            crate::app::dispatcher::relay::CopyBidirectionalError::Other(err) => {
+                match err.kind() {
+                    std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe => {
+                        debug!("connection {} closed with error {}", sess, err);
+                    }
+                    _ => {
+                        warn!("connection {} closed with error {}", sess, err);
+                    }
+                }
+            }
+        },
     }
 }
 
@@ -2531,5 +2561,83 @@ mod tests {
         ] {
             assert_eq!(reverse_lookup(&resolver, &dst).await, Some(expected));
         }
+    }
+
+    #[tokio::test]
+    async fn udp_association_releases_handler_and_router_before_relay()
+    -> anyhow::Result<()> {
+        let (outgoing, mut sent) = tokio::sync::mpsc::channel(4);
+        let (reply, incoming) = tokio::sync::mpsc::channel(4);
+        let io = crate::proxy::datagram::ChannelDatagram::new(outgoing, incoming);
+
+        let mut mock_handler = crate::proxy::mocks::MockDummyOutboundHandler::new();
+        mock_handler
+            .expect_identity()
+            .return_const("test outbound".into());
+        mock_handler
+            .expect_proto()
+            .return_const(crate::proxy::OutboundType::Direct);
+        mock_handler.expect_connect_datagram().return_once(|_, _| {
+            Ok(crate::proxy::Connected::new(Box::new(io), "test"))
+        });
+        let handler: AnyOutboundHandler = Arc::new(mock_handler);
+        let weak_handler = Arc::downgrade(&handler);
+
+        let resolver: ThreadSafeDNSResolver =
+            Arc::new(crate::app::dns::MockClashResolver::new());
+        let router: ArcRouter = Arc::new(crate::app::router::Router::new(
+            vec![
+                crate::config::internal::rule::RuleKind::Match {
+                    target: "DIRECT".to_owned(),
+                }
+                .into(),
+            ],
+            HashMap::new(),
+            resolver.clone(),
+            None,
+            None,
+            None,
+            ".".to_owned(),
+        )?);
+        let weak_router = Arc::downgrade(&router);
+
+        let manager = Manager::new();
+        let (forwarder, packets) = tokio::sync::mpsc::channel(4);
+        let (local, mut replies) = tokio::sync::mpsc::channel(4);
+        let session = tokio::spawn(connect_udp_association(
+            handler,
+            Session::default(),
+            resolver,
+            manager.clone(),
+            DialFailures::default(),
+            Some((router, 0)),
+            packets,
+            local,
+            Activity::new(),
+        ));
+
+        reply
+            .send(UdpPacket::new(b"first".to_vec(), packet().1, packet().1))
+            .await?;
+        assert!(replies.recv().await.is_some());
+
+        // While the UDP relay is still open, neither the outbound handler nor
+        // the router from the dialing configuration may remain retained.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak_handler.strong_count() > 0 || weak_router.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        // Relay must continue forwarding packets after handler & router drop.
+        forwarder.send(packet()).await?;
+        assert!(sent.recv().await.is_some());
+
+        drop(forwarder);
+        drop(reply);
+        tokio::time::timeout(Duration::from_secs(2), session).await??;
+        manager.stop().await;
+        Ok(())
     }
 }
