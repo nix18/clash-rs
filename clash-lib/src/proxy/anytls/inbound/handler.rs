@@ -158,12 +158,15 @@ impl Inbound {
 
         let name = format!("inbound {src_addr}");
         session::serve(&name, Box::new(stream), move |stream| {
-            let (Some(user), Some(dispatcher)) =
-                (current_user(&self.users, &hash), self.dispatcher.upgrade())
-            else {
+            let Some(user) = current_user(&self.users, &hash) else {
                 debug!("anytls inbound: {src_addr} is no longer allowed");
                 return false;
             };
+            if self.dispatcher.strong_count() == 0 {
+                debug!("anytls inbound: {src_addr} is no longer allowed");
+                return false;
+            }
+            let dispatcher = self.dispatcher.clone();
             let revoked = revoked(self.users.clone(), hash, user.clone());
             let sess = Session {
                 typ: Type::Anytls,
@@ -187,11 +190,19 @@ impl Inbound {
 async fn handle_stream(
     mut stream: AnyStream,
     mut sess: Session,
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: Weak<Dispatcher>,
     revoked: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    let mut revoked = std::pin::pin!(revoked);
     let request = read_request(&mut stream, &sess);
-    let (destination, udp) = timeout(HANDSHAKE_TIMEOUT, request).await??;
+    let (destination, udp) = tokio::select! {
+        biased;
+        () = &mut revoked => return Ok(()),
+        res = timeout(HANDSHAKE_TIMEOUT, request) => res??,
+    };
+    let Some(dispatcher) = dispatcher.upgrade() else {
+        return Ok(());
+    };
     sess.destination = destination;
     if udp.is_some() {
         sess.network = Network::Udp;

@@ -778,4 +778,179 @@ rules: ['MATCH,Proxy']",
         new.statistics_manager.stop().await;
         Ok(())
     }
+
+    /// Plain HTTP/1.1 keep-alive connections (idle or streaming a response),
+    /// stalled partial HTTP headers, and silent preconnect sockets must not pin
+    /// a replaced configuration across a reload.
+    #[tokio::test]
+    async fn http_keepalive_and_preconnect_connections_do_not_keep_the_replaced_config()
+    -> anyhow::Result<()> {
+        use tokio::{net::TcpListener, sync::oneshot};
+
+        crate::setup_default_crypto_provider();
+        let cwd = tempfile::tempdir()?;
+        let mixed = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
+        let http_port = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
+        let socks_port = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
+        let create = async |active| {
+            let config = crate::Config::Str(format!(
+                "port: {}
+socks-port: {}
+mixed-port: {}
+proxy-groups:
+  - {{name: Proxy, type: select, proxies: [DIRECT]}}
+rules: ['MATCH,Proxy']",
+                http_port.port(),
+                socks_port.port(),
+                mixed.port(),
+            ))
+            .try_parse()?;
+            create_components(cwd.path().into(), "cache.db", config, active).await
+        };
+        let old = Arc::new(create(None).await?);
+        assert_eq!(old.start_listeners().await, [""; 0]);
+
+        // Origin 1: replies immediately and keeps the upstream socket open
+        // until the proxy tears down its pooled upstream connection on reload.
+        let idle_origin = TcpListener::bind("127.0.0.1:0").await?;
+        let idle_origin_addr = idle_origin.local_addr()?;
+        let idle_origin_task = tokio::spawn(async move {
+            let Ok((mut s, _)) = idle_origin.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf).await;
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Length: 2\r\n",
+                "Connection: keep-alive\r\n\r\n",
+                "ok",
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            // Stay open until the proxy drops the pooled connection.
+            let _ = s.read(&mut req_buf).await;
+        });
+
+        // Origin 2: sends headers + first half of body, pauses across reload,
+        // then sends the second half.
+        let stream_origin = TcpListener::bind("127.0.0.1:0").await?;
+        let stream_origin_addr = stream_origin.local_addr()?;
+        let (resume_tx, resume_rx) = oneshot::channel::<()>();
+        let stream_origin_task = tokio::spawn(async move {
+            let Ok((mut s, _)) = stream_origin.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf).await;
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Length: 10\r\n",
+                "Connection: keep-alive\r\n\r\n",
+                "hello",
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = resume_rx.await;
+            let _ = s.write_all(b"world").await;
+        });
+
+        let read_until_headers = async |s: &mut TcpStream| -> io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            while !buf.ends_with(b"\r\n\r\n") {
+                buf.push(s.read_u8().await?);
+            }
+            Ok(buf)
+        };
+
+        let assert_closed = async |s: &mut TcpStream| -> anyhow::Result<()> {
+            let mut buf = [0u8; 16];
+            match tokio::time::timeout(Duration::from_secs(3), s.read(&mut buf))
+                .await?
+            {
+                Ok(0) => Ok(()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    Ok(())
+                }
+                other => anyhow::bail!("expected closed socket, got {other:?}"),
+            }
+        };
+
+        // 1) Idle HTTP/1.1 keep-alive client on HttpInbound (`port:`).
+        let mut keepalive = TcpStream::connect(http_port).await?;
+        keepalive
+            .write_all(
+                format!(
+                    "GET http://{idle_origin_addr}/ HTTP/1.1\r\nHost: \
+                     {idle_origin_addr}\r\nConnection: keep-alive\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let hdr = read_until_headers(&mut keepalive).await?;
+        assert!(hdr.starts_with(b"HTTP/1.1 200"));
+        let mut body2 = [0u8; 2];
+        keepalive.read_exact(&mut body2).await?;
+        assert_eq!(&body2, b"ok");
+
+        // 2) Streaming HTTP/1.1 client mid-response on MixedInbound.
+        let mut streaming = TcpStream::connect(mixed).await?;
+        streaming
+            .write_all(
+                format!(
+                    "GET http://{stream_origin_addr}/ HTTP/1.1\r\nHost: \
+                     {stream_origin_addr}\r\nConnection: keep-alive\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let hdr = read_until_headers(&mut streaming).await?;
+        assert!(hdr.starts_with(b"HTTP/1.1 200"));
+        let mut first_half = [0u8; 5];
+        streaming.read_exact(&mut first_half).await?;
+        assert_eq!(&first_half, b"hello");
+
+        // 3) Stalled partial HTTP first-request header on HttpInbound.
+        let mut partial_http = TcpStream::connect(http_port).await?;
+        partial_http.write_all(b"GET http://example.com/").await?;
+
+        // 4) Silent preconnect sockets (0 bytes sent) on HTTP, Mixed & SOCKS5.
+        let mut silent_http = TcpStream::connect(http_port).await?;
+        let mut silent_mixed = TcpStream::connect(mixed).await?;
+        let mut silent_socks = TcpStream::connect(socks_port).await?;
+
+        // Reload while all connections are open.
+        let new = create(Some(&old)).await?;
+        replace_and_wait_for_drop(&new, old).await?;
+
+        // Idle keep-alive, stalled partial header, and silent preconnects close
+        // cleanly on reload; pooled upstream socket closes too.
+        assert_closed(&mut keepalive).await?;
+        assert_closed(&mut partial_http).await?;
+        assert_closed(&mut silent_http).await?;
+        assert_closed(&mut silent_mixed).await?;
+        assert_closed(&mut silent_socks).await?;
+        tokio::time::timeout(Duration::from_secs(3), idle_origin_task).await??;
+        assert!(new.statistics_manager.recent_failures_snapshot().is_empty());
+
+        // In-flight streaming HTTP response finishes cleanly, then closes.
+        let _ = resume_tx.send(());
+        let mut second_half = [0u8; 5];
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            streaming.read_exact(&mut second_half),
+        )
+        .await??;
+        assert_eq!(&second_half, b"world");
+        assert_closed(&mut streaming).await?;
+
+        tokio::time::timeout(Duration::from_secs(3), stream_origin_task).await??;
+        new.stop_listeners().await;
+        new.statistics_manager.stop().await;
+        Ok(())
+    }
 }
