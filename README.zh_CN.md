@@ -30,6 +30,7 @@
 - **`GET /providers/proxies` 共享节点快照去重**（[上游 PR #1965](https://github.com/oxi-proxy/clash-rs/pull/1965)）：按出站句柄指针去重并复用单次查询结果，消除多策略组订阅下的重复堆分配尖峰与 Windows 堆碎片滞留。
 - **Windows 私有提交内存口径对齐**（[上游 PR #1966](https://github.com/oxi-proxy/clash-rs/pull/1966)）：Windows 上 `/memory` 与 `CLASH_RS_MEM_LIMIT_MB` 改为读取 `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`，排除共享 DLL 与可执行映像映射。
 - **TUN 启动期网络监听首次出站校验**（[上游 PR #1969](https://github.com/oxi-proxy/clash-rs/pull/1969)）：打开系统路由事件源后执行一次非侵入式初始检查，消除开机阶段出口网卡晚于配置解析就绪时的竞态丢事件问题，并在初始无可用出口网卡时自动进入退避重试，避免 TUN 路由黑洞。
+- **热重载 DNS 强引用死环与后台任务泄漏修复**（[上游 PR #1989](https://github.com/oxi-proxy/clash-rs/pull/1989)）：将 `DnsClient` / `DnsRuntimeProvider` / `HttpClient` 引导路由中的出站注册表改为弱引用，并为 `DnsClient` 后台任务启用 `AbortOnDropHandle` 且在热重载退场时重置闲置上游连接，彻底消除每次热重载（含开关 TUN）导致的整代对象与句柄泄漏。
 
 ### 版本号与产物下载
 

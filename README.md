@@ -30,6 +30,7 @@ This fork ([nix18/clash-rs](https://github.com/nix18/clash-rs)) tracks upstream 
 - **Deduplicated proxy snapshots in `GET /providers/proxies`** ([upstream PR #1965](https://github.com/oxi-proxy/clash-rs/pull/1965)): interns shared outbound handlers by pointer identity before fetching snapshots, eliminating redundant per-group map allocations and heap spikes on profiles with many proxy groups.
 - **Windows private commit memory accounting** ([upstream PR #1966](https://github.com/oxi-proxy/clash-rs/pull/1966)): reports `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` in `StatisticsManager::memory_usage()` on Windows so `/memory` and `CLASH_RS_MEM_LIMIT_MB` exclude shared DLL and executable mappings.
 - **Initial outbound interface verification on TUN startup** ([upstream PR #1969](https://github.com/oxi-proxy/clash-rs/pull/1969)): runs a non-disruptive initial network-watch verification after opening the OS route/link event source so cold-boot interfaces that appear before monitoring starts (or start missing) rebind automatically without getting stuck in a TUN routing loop.
+- **Hot-reload DNS outbound registry cycle & task leak fix** ([upstream PR #1989](https://github.com/oxi-proxy/clash-rs/pull/1989)): stores `WeakOutboundHandlerRegistry` in `DnsClient` / `DnsRuntimeProvider` / `HttpClient` bootstrap routing, wraps `DnsClient` background tasks in `AbortOnDropHandle`, and resets idle upstream DNS connections on reload so replaced configurations drop cleanly without leaking memory or handles.
 
 ### Release Versioning & Downloads
 
