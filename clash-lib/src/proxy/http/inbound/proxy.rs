@@ -128,9 +128,12 @@ async fn proxy(
                 .unwrap()),
         }
     } else {
-        if dispatcher.strong_count() == 0 {
+        // Hold the retiring dispatcher until upstream handoff finishes so a
+        // concurrent reload cannot drop it between this check and
+        // `Connector::call`; dropped once response headers arrive.
+        let Some(_dispatcher) = dispatcher.upgrade() else {
             return Ok(service_unavailable());
-        }
+        };
         // The proxy credentials are for us, not the target.
         req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         let downstream = hyper::upgrade::on(&mut req);

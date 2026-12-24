@@ -697,6 +697,7 @@ rules:
             net::{TcpListener, TcpStream},
         };
 
+        crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir()?;
         let http_port = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
         let mixed_port = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
@@ -841,6 +842,7 @@ rules: ['MATCH,Proxy']",
             sync::oneshot,
         };
 
+        crate::setup_default_crypto_provider();
         let cwd = tempfile::tempdir()?;
         let mixed_port = crate::tests::bind_tcp_and_udp().await?.0.local_addr()?;
         let create = async |active| {
@@ -897,6 +899,11 @@ rules: ['MATCH,Proxy']",
         assert_eq!(&first_half, b"hello");
 
         let weak_components = Arc::downgrade(&old);
+        let weak_outbounds = Arc::downgrade(&old.outbound_manager);
+        let weak_resolver = Arc::downgrade(&old.dns_resolver);
+        let weak_router = Arc::downgrade(&old.router);
+        let weak_dispatcher = Arc::downgrade(&old.dispatcher);
+        let weak_inbounds = Arc::downgrade(&old.inbound_manager);
         let new = Arc::new(create(Some(&old)).await?);
         new.replace_listeners(&old).await;
         old.events.revoke();
@@ -914,7 +921,13 @@ rules: ['MATCH,Proxy']",
         tokio::time::timeout(Duration::from_secs(3), origin_task).await??;
 
         tokio::time::timeout(Duration::from_secs(3), async {
-            while weak_components.strong_count() > 0 {
+            while weak_components.strong_count() > 0
+                || weak_outbounds.strong_count() > 0
+                || weak_resolver.strong_count() > 0
+                || weak_router.strong_count() > 0
+                || weak_dispatcher.strong_count() > 0
+                || weak_inbounds.strong_count() > 0
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
