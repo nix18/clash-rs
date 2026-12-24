@@ -1,9 +1,13 @@
 use crate::common::socket_mark::SocketMark;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -60,10 +64,17 @@ fn into_stream(upgraded: Upgraded) -> Option<AnyStream> {
     Some(join_prefixed(&parts.read_buf, r, w))
 }
 
+fn service_unavailable() -> Response<BoxBody<Bytes, std::io::Error>> {
+    let mut res =
+        Response::new(Empty::new().map_err(|never| match never {}).boxed());
+    *res.status_mut() = hyper::StatusCode::SERVICE_UNAVAILABLE;
+    res
+}
+
 async fn proxy(
     mut req: Request<hyper::body::Incoming>,
     src: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: Weak<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
     client: HttpClient,
@@ -77,6 +88,9 @@ async fn proxy(
     if req.method() == Method::CONNECT {
         match maybe_socks_addr(req.uri()) {
             Some(addr) => {
+                let Some(dispatcher) = dispatcher.upgrade() else {
+                    return Ok(service_unavailable());
+                };
                 tokio::task::spawn(async move {
                     match hyper::upgrade::on(req).await {
                         Ok(upgraded) => {
@@ -114,6 +128,9 @@ async fn proxy(
                 .unwrap()),
         }
     } else {
+        if dispatcher.strong_count() == 0 {
+            return Ok(service_unavailable());
+        }
         // The proxy credentials are for us, not the target.
         req.headers_mut().remove(hyper::header::PROXY_AUTHORIZATION);
         let downstream = hyper::upgrade::on(&mut req);
@@ -166,10 +183,11 @@ async fn tunnel(
 
 struct ProxyService {
     src: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: Weak<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
     client: HttpClient,
+    started_request: Arc<AtomicBool>,
 }
 
 impl hyper::service::Service<Request<hyper::body::Incoming>> for ProxyService {
@@ -178,6 +196,7 @@ impl hyper::service::Service<Request<hyper::body::Incoming>> for ProxyService {
     type Response = Response<BoxBody<Bytes, std::io::Error>>;
 
     fn call(&self, req: Request<Incoming>) -> Self::Future {
+        self.started_request.store(true, Ordering::Release);
         Box::pin(proxy(
             req,
             self.src,
@@ -189,13 +208,16 @@ impl hyper::service::Service<Request<hyper::body::Incoming>> for ProxyService {
     }
 }
 
-#[instrument(skip(stream, dispatcher, authenticator))]
+/// Serves an HTTP/1.1 proxy connection until the client leaves or `stopped`
+/// ends idle keep-alive connections when the listener closes.
+#[instrument(skip(stream, dispatcher, authenticator, stopped))]
 pub async fn handle(
     stream: TokioIo<AnyStream>,
     src: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
+    dispatcher: Weak<Dispatcher>,
     authenticator: ThreadSafeAuthenticator,
     fw_mark: Option<SocketMark>,
+    stopped: CancellationToken,
 ) {
     let client = Client::builder(TokioExecutor::new())
         .http1_title_case_headers(true)
@@ -204,21 +226,39 @@ pub async fn handle(
         .pool_max_idle_per_host(4)
         .build(Connector::new(src, dispatcher.clone(), fw_mark));
 
-    let result = http1::Builder::new()
-        .preserve_header_case(true)
-        .title_case_headers(true)
-        .serve_connection(
-            stream,
-            ProxyService {
-                src,
-                dispatcher,
-                authenticator,
-                fw_mark,
-                client,
-            },
-        )
-        .with_upgrades()
-        .await;
+    let started_request = Arc::new(AtomicBool::new(false));
+    let mut conn = std::pin::pin!(
+        http1::Builder::new()
+            .preserve_header_case(true)
+            .title_case_headers(true)
+            .serve_connection(
+                stream,
+                ProxyService {
+                    src,
+                    dispatcher,
+                    authenticator,
+                    fw_mark,
+                    client,
+                    started_request: Arc::clone(&started_request),
+                },
+            )
+            .with_upgrades()
+    );
+
+    let result = tokio::select! {
+        biased;
+        () = stopped.cancelled() => {
+            // If no request has ever been parsed (e.g. a stalled partial
+            // first request header), hyper stays in `KA::Busy` with non-empty
+            // `read_buf` and `graceful_shutdown` would wait indefinitely.
+            if !started_request.load(Ordering::Acquire) {
+                return;
+            }
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+        result = &mut conn => result,
+    };
 
     if let Err(http_err) = result {
         warn!("Error while serving HTTP connection: {}", http_err);

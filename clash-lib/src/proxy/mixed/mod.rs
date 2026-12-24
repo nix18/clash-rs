@@ -21,6 +21,7 @@ const PROTOCOL_SNIFF_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap on connections still waiting for their first byte, so silent
 /// connections can't pile up and exhaust file descriptors.
 const MAX_PENDING_SNIFFS: usize = 1024;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 pub struct MixedInbound {
@@ -71,6 +72,8 @@ impl InboundHandlerTrait for MixedInbound {
         let sniff_slots = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_SNIFFS));
 
         Ok(Box::pin(async move {
+            let stopped = CancellationToken::new();
+            let _stop = stopped.clone().drop_guard();
             loop {
                 let (socket, src_addr) = acceptor.accept().await;
 
@@ -84,8 +87,9 @@ impl InboundHandlerTrait for MixedInbound {
                     continue;
                 };
 
-                let dispatcher = self.dispatcher.clone();
+                let dispatcher = Arc::downgrade(&self.dispatcher);
                 let authenticator = self.authenticator.clone();
+                let stopped = stopped.clone();
                 let fw_mark = self.fw_mark;
                 let listen_addr = self.addr;
 
@@ -94,12 +98,15 @@ impl InboundHandlerTrait for MixedInbound {
                 // loop for everyone else.
                 tokio::spawn(async move {
                     let mut p = [0; 1];
-                    let n = match tokio::time::timeout(
-                        PROTOCOL_SNIFF_TIMEOUT,
-                        socket.peek(&mut p),
-                    )
-                    .await
-                    {
+                    let peeked = tokio::select! {
+                        biased;
+                        () = stopped.cancelled() => return,
+                        res = tokio::time::timeout(
+                            PROTOCOL_SNIFF_TIMEOUT,
+                            socket.peek(&mut p),
+                        ) => res,
+                    };
+                    let n = match peeked {
                         Ok(Ok(n)) => n,
                         Ok(Err(e)) => {
                             warn!(
@@ -129,6 +136,9 @@ impl InboundHandlerTrait for MixedInbound {
 
                     match p[0] {
                         socks::SOCKS5_VERSION => {
+                            let Some(dispatcher) = dispatcher.upgrade() else {
+                                return;
+                            };
                             let mut sess = Session {
                                 network: Network::Tcp,
                                 typ: Type::Socks5,
@@ -151,6 +161,7 @@ impl InboundHandlerTrait for MixedInbound {
                                 dispatcher,
                                 authenticator,
                                 fw_mark,
+                                stopped,
                             )
                             .await;
                         }
