@@ -244,9 +244,10 @@ async fn read_request(
 
 #[cfg(test)]
 mod tests {
-    use crate::proxy::anytls::framing;
-    use crate::proxy::anytls::inbound::tls::build_tls_acceptor;
-    use crate::session::{Session, SocksAddr, Type};
+    use crate::{
+        proxy::anytls::{framing, inbound::tls::build_tls_acceptor},
+        session::{Session, SocksAddr, Type},
+    };
     use futures::FutureExt;
     use sha2::Digest;
     use std::sync::Arc;
@@ -287,19 +288,20 @@ mod tests {
         users: tokio::sync::watch::Receiver<Arc<super::UserMap>>,
         dispatcher: std::sync::Weak<crate::Dispatcher>,
         hash: [u8; 32],
-    ) -> anyhow::Result<(
+    ) -> (
         tokio_rustls::client::TlsStream<TcpStream>,
         tokio::task::JoinHandle<()>,
-    )> {
+    ) {
         install_crypto_provider();
         let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let acceptor = build_tls_acceptor(
             Some(&cert.pem()),
             Some(&signing_key.serialize_pem()),
-        )?;
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
         let inbound = super::Inbound {
             acceptor,
             dispatcher,
@@ -308,82 +310,68 @@ mod tests {
             fallback: None,
         };
         let server = tokio::spawn(async move {
-            if let Ok((stream, src)) = listener.accept().await {
-                inbound.handle_connection(stream, src).await;
-            }
+            let (stream, src) = listener.accept().await.unwrap();
+            inbound.handle_connection(stream, src).await;
         });
-        let tcp = TcpStream::connect(addr).await?;
+        let tcp = TcpStream::connect(addr).await.unwrap();
         let config = rustls::ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifier))
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(config));
-        let mut tls = connector
-            .connect(rustls::pki_types::ServerName::try_from("localhost")?, tcp)
-            .await?;
-        tls.write_all(&hash).await?;
-        tls.write_all(&0u16.to_be_bytes()).await?;
-        tls.flush().await?;
-        Ok((tls, server))
+        let server_name =
+            rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        tls.write_all(&hash).await.unwrap();
+        tls.write_all(&0u16.to_be_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        (tls, server)
     }
 
-    async fn open_stream_and_expect_close(
-        tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
-    ) -> anyhow::Result<()> {
+    fn stream_request_frames() -> bytes::BytesMut {
         let mut frames = bytes::BytesMut::new();
-        frames.extend_from_slice(&framing::encode_frame(
-            framing::CMD_SETTINGS,
-            0,
-            b"v=2",
-        )?);
-        frames.extend_from_slice(&framing::encode_frame(framing::CMD_SYN, 1, &[])?);
-        tls.write_all(&frames).await?;
-        tls.flush().await?;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut buf = [0u8; 64];
-            loop {
-                match tls.read(&mut buf).await {
-                    Ok(0) => return Ok(()),
-                    Ok(_) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        })
-        .await??;
-        Ok(())
+        frames.extend_from_slice(
+            &framing::encode_frame(framing::CMD_SETTINGS, 0, b"v=2").unwrap(),
+        );
+        frames.extend_from_slice(
+            &framing::encode_frame(framing::CMD_SYN, 1, &[]).unwrap(),
+        );
+        frames
     }
 
     #[tokio::test]
-    async fn stopped_listener_refuses_new_streams() -> anyhow::Result<()> {
+    async fn stopped_listener_refuses_new_streams() {
         let hash = [1; 32];
         let map = Arc::new(super::UserMap::from([(hash, "user".to_owned())]));
         let (_sender, users) = tokio::sync::watch::channel(map);
         let (mut tls, server) =
-            connect_inbound(users, std::sync::Weak::new(), hash).await?;
-        open_stream_and_expect_close(&mut tls).await?;
-        tokio::time::timeout(std::time::Duration::from_secs(5), server).await??;
-        Ok(())
+            connect_inbound(users, std::sync::Weak::new(), hash).await;
+        tls.write_all(&stream_request_frames()).await.unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn revoked_user_refuses_new_streams() -> anyhow::Result<()> {
+    async fn revoked_user_refuses_new_streams() {
         let hash = [1; 32];
         let map = Arc::new(super::UserMap::from([(hash, "user".to_owned())]));
         let (sender, users) = tokio::sync::watch::channel(map);
         let (mut tls, server) =
-            connect_inbound(users, std::sync::Weak::new(), hash).await?;
+            connect_inbound(users, std::sync::Weak::new(), hash).await;
         sender.send_replace(Default::default());
-        open_stream_and_expect_close(&mut tls).await?;
-        tokio::time::timeout(std::time::Duration::from_secs(5), server).await??;
-        Ok(())
+        tls.write_all(&stream_request_frames()).await.unwrap();
+        tls.flush().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn pending_request_ends_on_revocation_but_dropped_dispatcher_returns()
-    -> anyhow::Result<()> {
+    async fn pending_request_ends_on_revocation_but_dropped_dispatcher_returns() {
         let sess = || Session {
             typ: Type::Anytls,
             ..Default::default()
@@ -402,25 +390,31 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!task.is_finished());
         let _ = revoke_tx.send(());
-        tokio::time::timeout(std::time::Duration::from_secs(1), task).await???;
+        tokio::time::timeout(std::time::Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut buf = [0u8; 1];
-        assert_eq!(client.read(&mut buf).await?, 0);
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
 
         let (mut client, server) = tokio::io::duplex(64);
         let mut request = bytes::BytesMut::new();
         SocksAddr::from((std::net::Ipv4Addr::LOCALHOST, 80)).write_buf(&mut request);
-        client.write_all(&request).await?;
-        client.flush().await?;
+        client.write_all(&request).await.unwrap();
+        client.flush().await.unwrap();
         let result = super::handle_stream(
             Box::new(server),
             sess(),
             std::sync::Weak::new(),
             std::future::pending(),
         );
-        tokio::time::timeout(std::time::Duration::from_secs(1), result).await??;
+        tokio::time::timeout(std::time::Duration::from_secs(1), result)
+            .await
+            .unwrap()
+            .unwrap();
         let mut buf = [0u8; 1];
-        assert_eq!(client.read(&mut buf).await?, 0);
-        Ok(())
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
     }
 
     /// Tests that unauthenticated connections are forwarded to the fallback
