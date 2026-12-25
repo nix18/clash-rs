@@ -14,16 +14,41 @@ use smoltcp::{
     socket::tcp,
     wire::{IpProtocol, TcpPacket},
 };
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::sync::mpsc;
 
 // Each local TCP flow has two smoltcp buffers and two application rings.
-// Keep the extension's budget bounded without shrinking the desktop window.
-const TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") {
+// Keep the extension's budget bounded without shrinking the desktop window,
+// while allowing desktop hosts to tune it via
+// CLASH_RS_NETSTACK_TCP_BUFFER_BYTES.
+const DEFAULT_TCP_BUFFER_SIZE: usize = if cfg!(target_os = "ios") {
     64 * 1024
 } else {
     256 * 1024
 };
+const MIN_TCP_BUFFER_SIZE: usize = 16 * 1024; // 16 KiB
+// Cap at the default so the env override can only reduce per-SYN allocation.
+const MAX_TCP_BUFFER_SIZE: usize = DEFAULT_TCP_BUFFER_SIZE;
+
+fn parse_tcp_buffer_size(raw: Option<&str>, default: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(MIN_TCP_BUFFER_SIZE, MAX_TCP_BUFFER_SIZE))
+        .unwrap_or(default)
+}
+
+fn tcp_buffer_size() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let env = std::env::var("CLASH_RS_NETSTACK_TCP_BUFFER_BYTES").ok();
+        parse_tcp_buffer_size(env.as_deref(), DEFAULT_TCP_BUFFER_SIZE)
+    })
+}
 /// How long a new socket may wait in Listen for its SYN to be processed.
 const LISTEN_GRACE: Duration = Duration::from_secs(10);
 /// How often the stack still polls while waiting for room in a full
@@ -44,9 +69,10 @@ fn closed(what: &'static str) -> std::io::Error {
 }
 
 fn new_tcp_socket() -> tcp::Socket<'static> {
+    let buf_size = tcp_buffer_size();
     let mut socket = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]),
-        tcp::SocketBuffer::new(vec![0u8; TCP_BUFFER_SIZE]),
+        tcp::SocketBuffer::new(vec![0u8; buf_size]),
+        tcp::SocketBuffer::new(vec![0u8; buf_size]),
     );
     socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(28)));
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(
@@ -82,12 +108,13 @@ pub(crate) struct TcpStreamHandle {
 
 impl TcpStreamHandle {
     pub fn new(peer: SocketAddr, dst: SocketAddr) -> Self {
+        let buf_size = tcp_buffer_size();
         Self {
             peer,
             dst,
-            recv_buffer: LockFreeRingBuffer::new(TCP_BUFFER_SIZE),
+            recv_buffer: LockFreeRingBuffer::new(buf_size),
             recv_waker: AtomicWaker::new(),
-            send_buffer: LockFreeRingBuffer::new(TCP_BUFFER_SIZE),
+            send_buffer: LockFreeRingBuffer::new(buf_size),
             send_waker: AtomicWaker::new(),
             close: TcpCloseState::new(),
         }
@@ -824,5 +851,28 @@ impl futures::Stream for TcpListener {
     ) -> std::task::Poll<Option<Self::Item>> {
         // Ends once the stack task exits and drops the emitter.
         self.socket_stream.poll_recv(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tcp_buffer_size_clamps_and_defaults() {
+        let def = DEFAULT_TCP_BUFFER_SIZE;
+        assert_eq!(parse_tcp_buffer_size(None, def), def);
+        assert_eq!(parse_tcp_buffer_size(Some(""), def), def);
+        assert_eq!(parse_tcp_buffer_size(Some("0"), def), def);
+        assert_eq!(parse_tcp_buffer_size(Some("abc"), def), def);
+        assert_eq!(parse_tcp_buffer_size(Some("65536"), def), 65_536);
+        assert_eq!(
+            parse_tcp_buffer_size(Some("1024"), def),
+            MIN_TCP_BUFFER_SIZE
+        );
+        assert_eq!(
+            parse_tcp_buffer_size(Some("99999999"), def),
+            MAX_TCP_BUFFER_SIZE
+        );
     }
 }
