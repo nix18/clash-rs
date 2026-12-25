@@ -22,6 +22,9 @@ This fork ([nix18/clash-rs](https://github.com/nix18/clash-rs)) tracks upstream 
 
 ### Fork Customizations & Merged Upstream Contributions
 
+- **Submitted upstream PRs (pending review)**:
+  - **Lazy group health checks by default & wait for first `touch()`** ([upstream PR #1999](https://github.com/oxi-proxy/clash-rs/pull/1999)): aligns `url-test` / `fallback` / `load-balance` / `smart` groups with `lazy: true` (matching `proxy-providers` and Mihomo/Clash), skips startup/reload probe storms on unused groups, and wakes immediately via `Notify` on first `touch()` or post-idle reuse.
+  - **Bypass `AnyTLS` session pooling on ephemeral URL-test probes** ([upstream PR #2000](https://github.com/oxi-proxy/clash-rs/pull/2000)): marks `ProxyHealth::run_url_test` sessions as `ephemeral` (propagated through `ProxyConnector`) so one-shot delay tests close immediately instead of leaving hundreds of idle TLS sessions parked for 30s or consuming warm traffic sessions.
 - **Fork-specific desktop additions**:
   - **Netstack TUN TCP buffer tuning**: supports `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES` (`16 KiB`–`256 KiB`) to bound per-connection smoltcp TCP buffer usage on desktop hosts.
   - **SOCKS5 & AnyTLS pending-handshake reload polish**: cancels pending `SOCKS5` handshakes cleanly on listener stop (without polluting `recent_failures`) and keeps `Weak<Dispatcher>` across `AnyTLS` inbound `read_request`.
