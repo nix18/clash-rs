@@ -23,7 +23,7 @@
 ### Fork 专属定制与已合入上游的贡献
 
 - **已提交上游待审的 PR**：
-  - **策略组默认 `lazy: true` 且首次使用前不主动全量测速**（[上游 PR #1999](https://github.com/oxi-proxy/clash-rs/pull/1999)）：将 `url-test` / `fallback` / `load-balance` / `smart` 策略组默认行为对齐 `proxy-providers` 与 Mihomo/Clash，消除冷启与热重载时对未使用策略组的全量测速风暴，并在首次 `touch()` 或闲置恢复时毫秒级即时唤醒测速。
+  - **策略组默认 `lazy: true` 且首次使用前不主动全量测速**（[上游 PR #1999](https://github.com/oxi-proxy/clash-rs/pull/1999)）：将 `url-test` / `fallback` / `load-balance` / `smart` 策略组默认行为对齐 `proxy-providers` 与 Mihomo/Clash，消除冷启与热重载时对未使用策略组的全量测速风暴，并在首次 `touch()` 或闲置恢复时毫秒级即时唤醒测速。后续修复（`v0.14.1.3`）：下一轮测速间隔改为自本轮完成时刻起算，活跃的 lazy 定时器在「下一轮检查时刻」与「`touch` 过期时刻」中较早者唤醒，因此过期后再次 `touch` 会立即测速而无需等到原间隔结束。
   - **一次性 `url-test` 测速连接不入 `AnyTLS` 空闲会话池**（[上游 PR #2000](https://github.com/oxi-proxy/clash-rs/pull/2000)）：为 `ProxyHealth::run_url_test` 标记 `ephemeral`（并经 `ProxyConnector` 透传），使一次性测速连接结束后立即关闭，不再残留上百条 30 秒空闲 TLS 会话，也不抢占正常流量的温连接池。
 - **Fork 专属桌面端增强**：
   - **TUN TCP 缓冲区按需调优**：支持通过环境变量 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES`（`16 KiB`–`256 KiB`）限制桌面端每连接 `smoltcp` TCP 缓冲区内存占用。
