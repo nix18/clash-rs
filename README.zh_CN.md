@@ -18,21 +18,16 @@
 
 ## Clash Macaron 衍生分支说明
 
-本仓库（[nix18/clash-rs](https://github.com/nix18/clash-rs)）默认分支 `clash-macaron` 基于上游 [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) 维护，为 [Clash Macaron](https://github.com/nix18/clash-macaron) 提供预编译桌面端内核产物。
+本仓库（[nix18/clash-rs](https://github.com/nix18/clash-rs)）默认分支 `clash-macaron` 基于上游 [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) 维护（当前已同步至 **`v0.14.1`**），为 [Clash Macaron](https://github.com/nix18/clash-macaron) 提供预编译桌面端内核产物。
 
-### 包含的补丁（均已向上游提交 PR）
+### Fork 专属定制与已合入上游的贡献
 
-- **忽略值为 `0` 的顶层入站端口**（[上游 PR #1908](https://github.com/oxi-proxy/clash-rs/pull/1908)）：将 `port: 0`、`socks-port: 0`、`redir-port: 0`、`tproxy-port: 0` 与 `mixed-port: 0` 视为禁用端口，而不是绑定随机临时端口，与 Mihomo / Clash 配置语义保持一致。
-- **支持非标准路径与查询参数的 DoH 地址**（[上游 PR #1909](https://github.com/oxi-proxy/clash-rs/pull/1909)）：完整保留配置中的自定义 DoH 路径与查询串（如 `https://dns.example.com/custom-token` 或 `/dns-query?k=v`）并在 HTTP/2 `:path` 中发送；未指定路径时默认使用 `/dns-query`，日志输出隐藏路径以避免令牌泄漏。
-- **支持 `hosts:` 域名到域名（CNAME）映射**（[上游 PR #1910](https://github.com/oxi-proxy/clash-rs/pull/1910)）：兼容 Mihomo 的 `hosts` 域名改写（含循环检测与最大跳转深度限制），避免中转/专线节点域名被忽略而回落公网兜底 IP。
-- **macOS 内存口径对齐与内存占用优化**（[上游 PR #1911](https://github.com/oxi-proxy/clash-rs/pull/1911)）：macOS 上 `/memory` 改为读取 `ri_phys_footprint`（与活动监视器一致），通过 `malloc_zone_pressure_relief` 归还空闲堆页，跨出站复用单一 `GLOBAL_PKI_VERIFIER`，并支持通过 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES` 调节 TUN 每连接 TCP 缓冲区大小。
-- **纯 IPv4 网卡 UDP 绑定修复**（[上游 PR #1927](https://github.com/oxi-proxy/clash-rs/pull/1927)）：在 Windows/Apple 纯 IPv4 网卡上直接创建 IPv4 UDP 套接字，避免直连 DNS/UDP 触发 `WSAEINVAL (10022)` 失败。
-- **`GET /providers/proxies` 共享节点快照去重**（[上游 PR #1965](https://github.com/oxi-proxy/clash-rs/pull/1965)）：按出站句柄指针去重并复用单次查询结果，消除多策略组订阅下的重复堆分配尖峰与 Windows 堆碎片滞留。
-- **Windows 私有提交内存口径对齐**（[上游 PR #1966](https://github.com/oxi-proxy/clash-rs/pull/1966)）：Windows 上 `/memory` 与 `CLASH_RS_MEM_LIMIT_MB` 改为读取 `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage`，排除共享 DLL 与可执行映像映射。
-- **TUN 启动期网络监听首次出站校验**（[上游 PR #1969](https://github.com/oxi-proxy/clash-rs/pull/1969)）：打开系统路由事件源后执行一次非侵入式初始检查，消除开机阶段出口网卡晚于配置解析就绪时的竞态丢事件问题，并在初始无可用出口网卡时自动进入退避重试，避免 TUN 路由黑洞。
-- **热重载 DNS 强引用死环与后台任务泄漏修复**（[上游 PR #1989](https://github.com/oxi-proxy/clash-rs/pull/1989)）：将 `DnsClient` / `DnsRuntimeProvider` / `HttpClient` 引导路由中的出站注册表改为弱引用，并为 `DnsClient` 后台任务启用 `AbortOnDropHandle`，彻底消除无存活连接时热重载导致的整代对象与句柄泄漏。
-- **热重载期间从活跃会话中彻底释放旧代配置引用**（[上游 PR #1994](https://github.com/oxi-proxy/clash-rs/pull/1994)）：在 `dispatch_stream_to` 进入 `copy_bidirectional` 前原地释放 `Arc<Dispatcher>` 与 `AnyOutboundHandler`，让 SOCKS5 UDP 关联随旧监听同步结束，将 AnyTLS 入站连接改为 `Weak<Dispatcher>`，并为 TUIC/Naive/Tailscale 活跃流补齐生命周期守护，确保长连接平滑跨重载的同时不钉死旧代 `RuntimeComponents`。
-- **热重载期间释放 HTTP/1.1 Keep-Alive 与各入站静默预连接占用的旧代配置**（[上游 PR #1997](https://github.com/oxi-proxy/clash-rs/pull/1997)）：将 HTTP 入站 `ProxyService` 与 `Connector` 改为持有 `Weak<Dispatcher>`，旧监听停止时优雅关闭空闲 HTTP/1.1 keep-alive 连接（释放 `hyper_util::Client` 池化上游连接与 1 MiB `duplex` 缓冲）并清理卡滞半包请求头，同时保证传输中的流式响应平滑完成；同步收敛 HTTP、Mixed、Shadowsocks、SOCKS5 与 AnyTLS 入站静默握手阶段的配置滞留。
+- **Fork 专属桌面端增强**：
+  - **TUN TCP 缓冲区按需调优**：支持通过环境变量 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES`（`16 KiB`–`256 KiB`）限制桌面端每连接 `smoltcp` TCP 缓冲区内存占用。
+  - **SOCKS5 与 AnyTLS 挂起握手重载收口**：旧监听关闭时静默取消挂起的 `SOCKS5` 握手（不污染 `recent_failures`），并在 `AnyTLS` 入站读取请求头期间保持 `Weak<Dispatcher>`。
+  - **4 段版本号与 7 平台桌面发布**：提供完整桌面端预编译产物及 `version.txt`、`SHA256SUMS`、`LICENSE`。
+- **已全部合入上游的 PR（11/11，均已包含在 `v0.14.0`–`v0.14.1`）**：
+  - [#1908](https://github.com/oxi-proxy/clash-rs/pull/1908)（忽略值为 `0` 的顶层入站端口）、[#1909](https://github.com/oxi-proxy/clash-rs/pull/1909)（保留自定义 DoH 路径与查询串）、[#1910](https://github.com/oxi-proxy/clash-rs/pull/1910)（`hosts:` 域名 CNAME 映射）、[#1911](https://github.com/oxi-proxy/clash-rs/pull/1911)（macOS `ri_phys_footprint` 口径、`malloc_zone_pressure_relief` 与共享 `GLOBAL_PKI_VERIFIER`）、[#1927](https://github.com/oxi-proxy/clash-rs/pull/1927)（纯 IPv4 网卡 UDP 绑定修复）、[#1965](https://github.com/oxi-proxy/clash-rs/pull/1965)（`GET /providers/proxies` 共享快照去重）、[#1966](https://github.com/oxi-proxy/clash-rs/pull/1966)（Windows 私有提交内存口径对齐）、[#1969](https://github.com/oxi-proxy/clash-rs/pull/1969)（TUN 启动期首次出站网卡校验）、[#1989](https://github.com/oxi-proxy/clash-rs/pull/1989)（热重载 DNS 强引用环与后台任务泄漏修复）、[#1994](https://github.com/oxi-proxy/clash-rs/pull/1994)（活跃流转发前释放旧代配置与 SOCKS5 UDP / AnyTLS / TUIC / Naive / Tailscale 热重载收口）以及 [#1997](https://github.com/oxi-proxy/clash-rs/pull/1997)（热重载释放 HTTP/1.1 Keep-Alive、慢速半包与静默预连接占用的旧代配置）。
 
 ### 版本号与产物下载
 
