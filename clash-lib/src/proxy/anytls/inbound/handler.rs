@@ -328,15 +328,64 @@ mod tests {
         (tls, server)
     }
 
-    fn stream_request_frames() -> bytes::BytesMut {
-        let mut frames = bytes::BytesMut::new();
-        frames.extend_from_slice(
-            &framing::encode_frame(framing::CMD_SETTINGS, 0, b"v=2").unwrap(),
-        );
-        frames.extend_from_slice(
-            &framing::encode_frame(framing::CMD_SYN, 1, &[]).unwrap(),
-        );
-        frames
+    async fn write_frame(
+        tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
+        cmd: u8,
+        id: u32,
+        data: &[u8],
+    ) {
+        let frame = framing::encode_frame(cmd, id, data).unwrap();
+        tls.write_all(&frame).await.unwrap();
+        tls.flush().await.unwrap();
+    }
+
+    async fn live_dispatcher() -> Arc<crate::Dispatcher> {
+        use crate::{
+            app::{
+                dispatcher::{DispatcherOptions, StatisticsManager},
+                outbound::manager::{OutboundManager, OutboundManagerOptions},
+                profile::ThreadSafeCacheFile,
+                remote_content_manager::ProxyHealth,
+                router::Router,
+            },
+            config::def::RunMode,
+            proxy::{direct, utils::test_utils::noop::NoopResolver},
+        };
+        let resolver: crate::app::dns::ThreadSafeDNSResolver =
+            Arc::new(NoopResolver);
+        let outbounds = OutboundManager::new(OutboundManagerOptions {
+            plain_outbounds: vec![Arc::new(direct::Handler::new("DIRECT"))],
+            groups: vec![],
+            proxy_providers: Default::default(),
+            proxy_names: vec![],
+            dns_resolver: resolver.clone(),
+            cache_store: ThreadSafeCacheFile::new("", false),
+            cwd: ".".to_owned(),
+            proxy_health: ProxyHealth::for_test(resolver.clone()),
+            outbound_registry: Default::default(),
+            plugins: Default::default(),
+        })
+        .await
+        .unwrap();
+        let router = Router::new(
+            vec![],
+            Default::default(),
+            resolver.clone(),
+            None,
+            None,
+            None,
+            ".".to_owned(),
+        )
+        .unwrap();
+        Arc::new(crate::Dispatcher::new(DispatcherOptions {
+            outbound_manager: Arc::new(outbounds),
+            router: Arc::new(router),
+            resolver,
+            mode: RunMode::Rule,
+            statistics_manager: StatisticsManager::new(),
+            tcp_buffer_size: None,
+            default_interface: Default::default(),
+        }))
     }
 
     #[tokio::test]
@@ -344,10 +393,12 @@ mod tests {
         let hash = [1; 32];
         let map = Arc::new(super::UserMap::from([(hash, "user".to_owned())]));
         let (_sender, users) = tokio::sync::watch::channel(map);
+        let dispatcher = live_dispatcher().await;
         let (mut tls, server) =
-            connect_inbound(users, std::sync::Weak::new(), hash).await;
-        tls.write_all(&stream_request_frames()).await.unwrap();
-        tls.flush().await.unwrap();
+            connect_inbound(users, Arc::downgrade(&dispatcher), hash).await;
+        drop(dispatcher);
+        write_frame(&mut tls, framing::CMD_SETTINGS, 0, b"v=2").await;
+        write_frame(&mut tls, framing::CMD_SYN, 1, &[]).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await
             .unwrap()
@@ -359,15 +410,26 @@ mod tests {
         let hash = [1; 32];
         let map = Arc::new(super::UserMap::from([(hash, "user".to_owned())]));
         let (sender, users) = tokio::sync::watch::channel(map);
+        let dispatcher = live_dispatcher().await;
         let (mut tls, server) =
-            connect_inbound(users, std::sync::Weak::new(), hash).await;
+            connect_inbound(users, Arc::downgrade(&dispatcher), hash).await;
+        write_frame(&mut tls, framing::CMD_SETTINGS, 0, b"v=2").await;
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tls.read(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(n > 0);
         sender.send_replace(Default::default());
-        tls.write_all(&stream_request_frames()).await.unwrap();
-        tls.flush().await.unwrap();
+        write_frame(&mut tls, framing::CMD_SYN, 1, &[]).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await
             .unwrap()
             .unwrap();
+        drop(dispatcher);
     }
 
     #[tokio::test]
