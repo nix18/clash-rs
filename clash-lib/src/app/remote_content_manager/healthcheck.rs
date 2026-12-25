@@ -166,36 +166,30 @@ impl HealthCheck {
                     proxy_health.check(&proxies, &url, None, false).await;
                 }
 
-                let mut ticker = tokio::time::interval(interval);
-                ticker.set_missed_tick_behavior(
-                    tokio::time::MissedTickBehavior::Delay,
-                );
-                ticker.tick().await; // First tick completes immediately.
+                let mut next_check = Instant::now() + interval;
                 loop {
-                    if lazy
-                        && !should_check(
-                            true,
-                            last_touch.get(),
-                            Instant::now(),
-                            interval,
-                        )
-                    {
-                        // Idle: sleep until touched again, then check right
-                        // away instead of waiting out the next interval.
-                        wait_for_touch(true).await;
-                        ticker.reset();
-                    } else {
-                        ticker.tick().await;
-                        debug!("healthcheck ticking: {}, lazy: {}", url, lazy);
-                        if !should_check(
-                            lazy,
-                            last_touch.get(),
-                            Instant::now(),
-                            interval,
-                        ) {
+                    if lazy {
+                        let Some(touched) = last_touch.get() else {
+                            wait_for_touch(false).await;
+                            next_check = Instant::now();
+                            continue;
+                        };
+                        let now = Instant::now();
+                        if !should_check(true, Some(touched), now, interval) {
+                            // Idle: sleep until touched again, then check
+                            // right away instead of waiting out the interval.
+                            wait_for_touch(true).await;
+                        } else if now < next_check {
+                            let wake_at = touched
+                                .checked_add(interval)
+                                .map_or(next_check, |exp| next_check.min(exp));
+                            tokio::time::sleep_until(wake_at).await;
                             continue;
                         }
+                    } else {
+                        tokio::time::sleep_until(next_check).await;
                     }
+                    debug!("healthcheck ticking: {}, lazy: {}", url, lazy);
                     let proxies = inner.read().await.proxies.clone();
                     // Other groups testing the same proxies reuse results.
                     proxy_health
@@ -207,6 +201,7 @@ impl HealthCheck {
                             interval / 2,
                         )
                         .await;
+                    next_check = Instant::now() + interval;
                 }
             };
             tokio::select! {
@@ -416,6 +411,60 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(health.check_round(), 2);
+        health.stop();
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_healthcheck_wakes_promptly_after_touch_expires_mid_interval()
+    -> anyhow::Result<()> {
+        let health = ProxyHealth::for_test(Arc::new(NoopResolver));
+        let hc = HealthCheck::new(
+            vec![],
+            "http://example.com".into(),
+            INTERVAL.as_secs(),
+            true,
+            health.clone(),
+        );
+        hc.kick_off().await;
+        hc.touch().await;
+        for _ in 0..1000 {
+            if health.check_round() >= 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(health.check_round(), 1);
+
+        // Touch at t=1s, then advance to t=300s so round 2 runs while the
+        // touch is still barely active (1s left before expiry).
+        tokio::time::advance(Duration::from_secs(1)).await;
+        hc.touch().await;
+        tokio::time::advance(INTERVAL - Duration::from_secs(1)).await;
+        for _ in 0..1000 {
+            if health.check_round() >= 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(health.check_round(), 2);
+
+        // Advance past expiry (t=303s), well before the next tick (t=600s).
+        tokio::time::advance(Duration::from_secs(3)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!hc.should_check_now());
+
+        // Touching right after expiry must wake immediately, not at t=600s.
+        hc.touch().await;
+        for _ in 0..1000 {
+            if health.check_round() >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(health.check_round(), 3);
         health.stop();
         Ok(())
     }
