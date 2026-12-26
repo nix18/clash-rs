@@ -114,6 +114,7 @@ hosts:
 # ── Experimental ──────────────────────────────────────────────────────────────
 experimental:
   tcp-buffer-size: 65536    # Buffer size for bidirectional TCP copy (bytes)
+  # tun-tcp-buffer-size: 262144  # Each of a TUN TCP connection's 4 buffers (bytes); smaller saves memory
 
 # ── DNS ───────────────────────────────────────────────────────────────────────
 dns:
