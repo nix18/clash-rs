@@ -77,8 +77,8 @@ where
 pub struct NetStackOptions {
     /// Bound on queued outbound TCP packets.
     pub tcp_tx_capacity: usize,
-    /// Size in bytes of each of the four buffers of a TCP flow, limited to
-    /// 16 KiB..=the default.
+    /// Logical capacity of each TCP buffer in bytes, clamped to the range
+    /// from 16 KiB to the platform default (64 KiB on iOS, 256 KiB elsewhere).
     pub tcp_buffer_size: usize,
 }
 

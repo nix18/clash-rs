@@ -481,18 +481,25 @@ async fn test_tcp_buffer_size() -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     init();
-    let default = NetStackOptions::default().tcp_buffer_size;
+    let default = if cfg!(target_os = "ios") {
+        64 * 1024
+    } else {
+        256 * 1024
+    };
 
     for (tcp_buffer_size, expected) in [
-        (0, 16 * 1024),
-        (32 * 1024, 32 * 1024),
-        (usize::MAX, default),
+        (None, default),
+        (Some(0), 16 * 1024),
+        (Some(32 * 1024), 32 * 1024),
+        (Some(usize::MAX), default),
     ] {
-        let (stack, mut tcp_listener, _udp_socket) =
-            NetStack::with_options(NetStackOptions {
+        let (stack, mut tcp_listener, _udp_socket) = match tcp_buffer_size {
+            None => NetStack::new(),
+            Some(tcp_buffer_size) => NetStack::with_options(NetStackOptions {
                 tcp_buffer_size,
                 ..Default::default()
-            });
+            }),
+        };
         let (mut stack_sink, _stack_stream) = stack.split();
         stack_sink.send(Packet::new(build_tcp_syn_packet())).await?;
         let mut stream = tcp_listener
