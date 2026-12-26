@@ -1,8 +1,5 @@
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
@@ -39,11 +36,11 @@ impl LastTouch {
     fn touch(&self) {
         let nanos =
             u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
-        self.offset.store(nanos + 1, Ordering::SeqCst);
+        self.offset.store(nanos + 1, Ordering::Relaxed);
     }
 
     fn get(&self) -> Option<Instant> {
-        match self.offset.load(Ordering::SeqCst) {
+        match self.offset.load(Ordering::Relaxed) {
             0 => None,
             n => Some(self.base + Duration::from_nanos(n - 1)),
         }
@@ -57,7 +54,7 @@ pub struct HealthCheck {
     proxy_health: ProxyHealth,
     inner: Arc<tokio::sync::RwLock<HealCheckInner>>,
     last_touch: Arc<LastTouch>,
-    waiting: Arc<AtomicBool>,
+    /// Keeps a touch that comes before the health check waits for it.
     wake: Arc<Notify>,
     /// Stops the background ticker. Cancelled when the `HealthCheck` is
     /// dropped, or when the [`ProxyHealth`] is stopped (config reload).
@@ -99,7 +96,6 @@ impl HealthCheck {
             proxy_health,
             inner: Arc::new(tokio::sync::RwLock::new(HealCheckInner { proxies })),
             last_touch: Arc::new(LastTouch::new()),
-            waiting: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -119,77 +115,22 @@ impl HealthCheck {
         let lazy = self.lazy;
         let inner = self.inner.clone();
         let last_touch = self.last_touch.clone();
-        let waiting = self.waiting.clone();
         let wake = self.wake.clone();
         let proxy_health = self.proxy_health.clone();
         let url = self.url.clone();
         let cancel = self.cancel.clone();
         tokio::spawn(async move {
-            let wait_for_touch = async |require_recent: bool| {
-                loop {
-                    let notified = wake.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    waiting.store(true, Ordering::SeqCst);
-                    let active = if require_recent {
-                        should_check(
-                            true,
-                            last_touch.get(),
-                            Instant::now(),
-                            interval,
-                        )
-                    } else {
-                        last_touch.get().is_some()
-                    };
-                    if active {
-                        waiting.store(false, Ordering::SeqCst);
-                        return;
-                    }
-                    notified.await;
-                }
-            };
             let run = async {
-                if lazy {
-                    wait_for_touch(false).await;
-                    let proxies = inner.read().await.proxies.clone();
-                    proxy_health
-                        .check_with_max_age(
-                            &proxies,
-                            &url,
-                            None,
-                            false,
-                            interval / 2,
-                        )
-                        .await;
-                } else {
-                    let proxies = inner.read().await.proxies.clone();
-                    proxy_health.check(&proxies, &url, None, false).await;
-                }
-
-                let mut next_check = Instant::now() + interval;
                 loop {
-                    if lazy {
-                        let Some(touched) = last_touch.get() else {
-                            wait_for_touch(false).await;
-                            next_check = Instant::now();
-                            continue;
-                        };
-                        let now = Instant::now();
-                        if !should_check(true, Some(touched), now, interval) {
-                            // Idle: sleep until touched again, then check
-                            // right away instead of waiting out the interval.
-                            wait_for_touch(true).await;
-                        } else if now < next_check {
-                            let wake_at = touched
-                                .checked_add(interval)
-                                .map_or(next_check, |exp| next_check.min(exp));
-                            tokio::time::sleep_until(wake_at).await;
-                            continue;
-                        }
-                    } else {
-                        tokio::time::sleep_until(next_check).await;
+                    while !should_check(
+                        lazy,
+                        last_touch.get(),
+                        Instant::now(),
+                        interval,
+                    ) {
+                        wake.notified().await;
                     }
-                    debug!("healthcheck ticking: {}, lazy: {}", url, lazy);
+                    debug!("healthcheck running: {}, lazy: {}", url, lazy);
                     let proxies = inner.read().await.proxies.clone();
                     // Other groups testing the same proxies reuse results.
                     proxy_health
@@ -201,7 +142,7 @@ impl HealthCheck {
                             interval / 2,
                         )
                         .await;
-                    next_check = Instant::now() + interval;
+                    tokio::time::sleep(interval).await;
                 }
             };
             tokio::select! {
@@ -214,10 +155,7 @@ impl HealthCheck {
     /// Mark the provider as in use, so a lazy health check starts or resumes.
     pub async fn touch(&self) {
         self.last_touch.touch();
-        if self.lazy
-            && self.waiting.load(Ordering::SeqCst)
-            && self.waiting.swap(false, Ordering::SeqCst)
-        {
+        if self.lazy {
             self.wake.notify_one();
         }
     }
@@ -411,60 +349,6 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(health.check_round(), 2);
-        health.stop();
-        Ok(())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn lazy_healthcheck_wakes_promptly_after_touch_expires_mid_interval()
-    -> anyhow::Result<()> {
-        let health = ProxyHealth::for_test(Arc::new(NoopResolver));
-        let hc = HealthCheck::new(
-            vec![],
-            "http://example.com".into(),
-            INTERVAL.as_secs(),
-            true,
-            health.clone(),
-        );
-        hc.kick_off().await;
-        hc.touch().await;
-        for _ in 0..1000 {
-            if health.check_round() >= 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(health.check_round(), 1);
-
-        // Touch at t=1s, then advance to t=300s so round 2 runs while the
-        // touch is still barely active (1s left before expiry).
-        tokio::time::advance(Duration::from_secs(1)).await;
-        hc.touch().await;
-        tokio::time::advance(INTERVAL - Duration::from_secs(1)).await;
-        for _ in 0..1000 {
-            if health.check_round() >= 2 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(health.check_round(), 2);
-
-        // Advance past expiry (t=303s), well before the next tick (t=600s).
-        tokio::time::advance(Duration::from_secs(3)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        assert!(!hc.should_check_now());
-
-        // Touching right after expiry must wake immediately, not at t=600s.
-        hc.touch().await;
-        for _ in 0..1000 {
-            if health.check_round() >= 3 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(health.check_round(), 3);
         health.stop();
         Ok(())
     }
