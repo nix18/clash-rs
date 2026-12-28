@@ -72,7 +72,14 @@ impl Client {
 
 /// Initial HTTP/2 flow-control windows (credits, not eager allocations).
 /// RFC 7540's 64 KiB default caps a single stream at ~5 Mbps at 100 ms RTT.
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+const H2_INITIAL_STREAM_WINDOW: u32 = 1024 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 const H2_INITIAL_STREAM_WINDOW: u32 = 8 * 1024 * 1024;
+
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
+const H2_INITIAL_CONN_WINDOW: u32 = 2 * 1024 * 1024;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 const H2_INITIAL_CONN_WINDOW: u32 = 16 * 1024 * 1024;
 
 #[async_trait]

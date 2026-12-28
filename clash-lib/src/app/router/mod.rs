@@ -38,8 +38,8 @@ pub(crate) mod rules;
 use crate::app::{geodata::GeoDataLookup, mmdb::MmdbLookup};
 pub use rules::RuleMatcher;
 
-/// Minimum contiguous rules of the same pure kind required to build an indexed
-/// batch instead of scanning linearly.
+/// Minimum contiguous pure rules required to build an indexed batch instead
+/// of scanning linearly.
 const MIN_BATCH_SPAN: usize = 8;
 
 struct IpCidrBatch {
@@ -167,10 +167,7 @@ fn compile_rule_steps(rules: &[RuleType]) -> Vec<RuleStep> {
     steps
 }
 
-fn match_domain_batch(
-    map: &HashMap<String, usize>,
-    domain: &str,
-) -> Option<usize> {
+fn match_domain_batch(map: &HashMap<String, usize>, domain: &str) -> Option<usize> {
     let mut stack = [0u8; 256];
     if domain.len() <= stack.len() {
         for (dst, &src) in stack.iter_mut().zip(domain.as_bytes()) {
@@ -183,10 +180,7 @@ fn match_domain_batch(
     }
 }
 
-fn match_suffix_batch(
-    map: &HashMap<String, usize>,
-    domain: &str,
-) -> Option<usize> {
+fn match_suffix_batch(map: &HashMap<String, usize>, domain: &str) -> Option<usize> {
     let mut stack = [0u8; 256];
     let owned;
     let lower: &str = if domain.len() <= stack.len() {
@@ -368,18 +362,17 @@ impl Router {
                     .destination
                     .domain()
                     .and_then(|domain| match_suffix_batch(map, domain)),
-                RuleStep::IpCidrBatch(batch) => {
-                    sess.resolved_ip.or(sess.destination.ip()).and_then(|ip| {
-                        match ip {
-                            IpAddr::V4(addr) => {
-                                batch.v4.matches(addr).map(|(_, _, &idx)| idx).min()
-                            }
-                            IpAddr::V6(addr) => {
-                                batch.v6.matches(addr).map(|(_, _, &idx)| idx).min()
-                            }
+                RuleStep::IpCidrBatch(batch) => sess
+                    .resolved_ip
+                    .or(sess.destination.ip())
+                    .and_then(|ip| match ip {
+                        IpAddr::V4(addr) => {
+                            batch.v4.matches(addr).map(|(_, _, &idx)| idx).min()
                         }
-                    })
-                }
+                        IpAddr::V6(addr) => {
+                            batch.v6.matches(addr).map(|(_, _, &idx)| idx).min()
+                        }
+                    }),
             };
 
             if let Some(index) = matched {
@@ -483,10 +476,9 @@ impl Router {
 
     /// Look up country code and ASN for an IP address.
     /// Uses `country_mmdb` for the ISO 3166-1 alpha-2 country code.
-    /// For ASN, preserves the original strategy: try
-    /// `asn_mmdb.lookup_country()` first (simplified/fast path, e.g.
-    /// Country.mmdb), fall back to `asn_mmdb.lookup_asn()` for the org
-    /// name.
+    /// For ASN, tries `asn_mmdb.lookup_asn()` first for the org name and AS
+    /// number, falling back to `asn_mmdb.lookup_country()` only when `asn_mmdb`
+    /// has no ASN record (e.g. Country.mmdb configured in the `asn_mmdb` slot).
     fn populate_geo_for_ip(
         ip: std::net::IpAddr,
         country_mmdb: &Option<MmdbLookup>,

@@ -75,7 +75,12 @@ fn scan_country_code(mut entry: &[u8]) -> Result<Option<String>, Error> {
         let (tag, wire_type) = decode_key(&mut entry).map_err(|x| {
             Error::InvalidConfig(format!("geosite decode failed: {x}"))
         })?;
-        if tag == 1 && wire_type == WireType::LengthDelimited {
+        if tag == 1 {
+            if wire_type != WireType::LengthDelimited {
+                return Err(Error::InvalidConfig(
+                    "geosite decode failed: invalid country code wire type".into(),
+                ));
+            }
             let len = decode_varint(&mut entry).map_err(|x| {
                 Error::InvalidConfig(format!("geosite decode failed: {x}"))
             })?;
@@ -191,7 +196,12 @@ impl GeoData {
             let (tag, wire_type) = decode_key(&mut slice).map_err(|x| {
                 Error::InvalidConfig(format!("geosite decode failed: {x}"))
             })?;
-            if tag == 1 && wire_type == WireType::LengthDelimited {
+            if tag == 1 {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(Error::InvalidConfig(
+                        "geosite decode failed: invalid entry wire type".into(),
+                    ));
+                }
                 let len = decode_varint(&mut slice).map_err(|x| {
                     Error::InvalidConfig(format!("geosite decode failed: {x}"))
                 })?;
@@ -296,8 +306,9 @@ mod tests {
         assert_eq!(cn.domain[0].value, "example.cn");
         assert!(sites.get("missing")?.is_none());
 
-        // Truncated entry must fail decoding.
+        // Truncated entry and wrong wire type on field 1 must fail decoding.
         assert!(GeoData::decode(&bytes[..bytes.len() - 2]).is_err());
+        assert!(GeoData::decode(&[0x08, 0x01]).is_err());
 
         // Invalid regex must be rejected by validate().
         let bad_regex = GeoSiteList {

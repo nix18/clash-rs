@@ -116,9 +116,7 @@ impl ClientFingerprint {
             kx_groups,
             ..CryptoProvider::clone(base)
         });
-        Ok(CHROME_CRYPTO_PROVIDER
-            .get_or_init(|| provider)
-            .clone())
+        Ok(CHROME_CRYPTO_PROVIDER.get_or_init(|| provider).clone())
     }
 
     /// Sets the rest of the ClientHello, and the browser's ALPN.

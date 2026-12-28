@@ -192,8 +192,8 @@ pub trait RuleProvider: Provider {
     fn search(&self, sess: &Session) -> bool {
         self.find_rule(sess).is_some()
     }
-    /// Lightweight domain membership check used by DNS rule-set filters without
-    /// constructing a full `Session`.
+    /// Lightweight domain membership check used by DNS rule-set filters
+    /// without constructing a full `Session`.
     fn search_domain(&self, domain: &str) -> bool {
         let sess = Session {
             destination: crate::session::SocksAddr::Domain(domain.to_owned(), 0),

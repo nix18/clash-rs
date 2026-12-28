@@ -3,8 +3,7 @@ use crate::{
     app::net::OutboundInterface,
     common::{
         singleflight::SingleFlight, socket_mark::SocketMark,
-        timed_future::TimedFuture,
-        utils::serialize_duration,
+        timed_future::TimedFuture, utils::serialize_duration,
     },
     proxy::{AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType},
     session::Session,

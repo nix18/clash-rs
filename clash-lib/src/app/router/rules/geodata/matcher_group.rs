@@ -162,7 +162,7 @@ mod tests {
         assert!(!group.apply("notgoogle.com"));
         assert!(!group.apply("google.com.org"));
 
-        // Exact matches only exact (case-insensitive), not subdomains or dots.
+        // Exact matches only exact (case-insensitive), not subdomains/dots.
         assert!(group.apply("exact.example.org"));
         assert!(group.apply("EXACT.EXAMPLE.ORG"));
         assert!(!group.apply("sub.exact.example.org"));

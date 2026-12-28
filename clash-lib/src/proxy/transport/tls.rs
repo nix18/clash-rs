@@ -64,6 +64,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for LazyReadAhead<S> {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         let this = self.get_mut();
         if this.pos < this.cap {
             let n = (this.cap - this.pos).min(out.remaining());
@@ -127,10 +130,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LazyReadAhead<S> {
     }
 }
 
-impl<S: crate::proxy::ProxyStream> crate::proxy::ProxyStream
-    for LazyReadAhead<S>
-{
-}
+impl<S: crate::proxy::ProxyStream> crate::proxy::ProxyStream for LazyReadAhead<S> {}
 
 #[derive(Default)]
 pub struct TLSOptions {
@@ -366,7 +366,10 @@ mod tests {
         // 32 KiB = 8 unbuffered 4 KiB reads, remaining 96 KiB = 4 reads of
         // 24 KiB + 1 EOF read = ~13 reads (far below 33 unbuffered reads).
         let total_reads = reads.load(Ordering::Relaxed);
-        assert!(total_reads <= 18, "expected coalesced reads, got {total_reads}");
+        assert!(
+            total_reads <= 18,
+            "expected coalesced reads, got {total_reads}"
+        );
         Ok(())
     }
 
@@ -375,8 +378,7 @@ mod tests {
         crate::setup_default_crypto_provider();
         let a = shared_proxy_client_config(true, None, vec![b"h2".to_vec()], None)?;
         let b = shared_proxy_client_config(true, None, vec![b"h2".to_vec()], None)?;
-        let c =
-            shared_proxy_client_config(false, None, vec![b"h2".to_vec()], None)?;
+        let c = shared_proxy_client_config(false, None, vec![b"h2".to_vec()], None)?;
         assert!(Arc::ptr_eq(&a, &b));
         assert!(!Arc::ptr_eq(&a, &c));
         Ok(())

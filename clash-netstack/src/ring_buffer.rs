@@ -41,18 +41,17 @@ impl LockFreeRingBuffer {
         }
 
         unsafe {
-            let buffer = &mut *self.buffer.get();
+            let base = (*self.buffer.get()).as_mut_ptr();
 
-            // Handle wrap-around
+            // Handle wrap-around using strictly disjoint sub-slices.
             if write_pos + to_write <= self.capacity {
-                // No wrap
-                buffer[write_pos..write_pos + to_write]
+                std::slice::from_raw_parts_mut(base.add(write_pos), to_write)
                     .copy_from_slice(&data[..to_write]);
             } else {
-                // Wrap around
                 let first_part = self.capacity - write_pos;
-                buffer[write_pos..].copy_from_slice(&data[..first_part]);
-                buffer[..to_write - first_part]
+                std::slice::from_raw_parts_mut(base.add(write_pos), first_part)
+                    .copy_from_slice(&data[..first_part]);
+                std::slice::from_raw_parts_mut(base, to_write - first_part)
                     .copy_from_slice(&data[first_part..to_write]);
             }
         }
@@ -82,13 +81,22 @@ impl LockFreeRingBuffer {
         }
 
         unsafe {
-            let buffer = &*self.buffer.get();
+            let base = (*self.buffer.get()).as_ptr();
             if read_pos + to_read <= self.capacity {
-                dst.put_slice(&buffer[read_pos..read_pos + to_read]);
+                dst.put_slice(std::slice::from_raw_parts(
+                    base.add(read_pos),
+                    to_read,
+                ));
             } else {
                 let first_part = self.capacity - read_pos;
-                dst.put_slice(&buffer[read_pos..]);
-                dst.put_slice(&buffer[..to_read - first_part]);
+                dst.put_slice(std::slice::from_raw_parts(
+                    base.add(read_pos),
+                    first_part,
+                ));
+                dst.put_slice(std::slice::from_raw_parts(
+                    base,
+                    to_read - first_part,
+                ));
             }
         }
 
@@ -116,19 +124,23 @@ impl LockFreeRingBuffer {
         }
 
         unsafe {
-            let buffer = &*self.buffer.get();
+            let base = (*self.buffer.get()).as_ptr();
 
-            // Handle wrap-around
+            // Handle wrap-around using strictly disjoint sub-slices.
             if read_pos + to_read <= self.capacity {
-                // No wrap
-                buf[..to_read]
-                    .copy_from_slice(&buffer[read_pos..read_pos + to_read]);
+                buf[..to_read].copy_from_slice(std::slice::from_raw_parts(
+                    base.add(read_pos),
+                    to_read,
+                ));
             } else {
-                // Wrap around
                 let first_part = self.capacity - read_pos;
-                buf[..first_part].copy_from_slice(&buffer[read_pos..]);
-                buf[first_part..to_read]
-                    .copy_from_slice(&buffer[..to_read - first_part]);
+                buf[..first_part].copy_from_slice(std::slice::from_raw_parts(
+                    base.add(read_pos),
+                    first_part,
+                ));
+                buf[first_part..to_read].copy_from_slice(
+                    std::slice::from_raw_parts(base, to_read - first_part),
+                );
             }
         }
 
@@ -166,7 +178,7 @@ mod tests {
         let mut out = ReadBuf::uninit(&mut storage);
         assert_eq!(rb.dequeue_to_read_buf(&mut out), 10);
         assert_eq!(out.filled(), b"0123456789");
-        // Only the 10 copied bytes should be marked initialized, not all 64.
+        // Only the 10 copied bytes should be marked initialized, not 64.
         assert_eq!(out.initialized().len(), 10);
 
         // Wrap around the end of the 16-byte ring (read_pos=10, write_pos=10).

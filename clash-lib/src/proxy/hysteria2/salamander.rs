@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::Cell,
     io::IoSliceMut,
     ops::DerefMut,
     sync::Arc,
@@ -19,7 +19,7 @@ thread_local! {
     /// Reused per-thread encryption buffer for `Salamander::try_send`,
     /// avoiding a heap allocation on every transmitted QUIC packet.
     #[allow(clippy::missing_const_for_thread_local)]
-    static TX_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static TX_SCRATCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
 struct SalamanderObfs {
@@ -106,19 +106,24 @@ impl AsyncUdpSocket for Salamander {
     }
 
     fn try_send(&self, transmit: &Transmit) -> std::io::Result<()> {
-        TX_SCRATCH.with(|cell| {
-            let mut scratch = cell.borrow_mut();
-            self.obfs.encrypt_into(transmit.contents, &mut scratch);
-            let mut v = transmit.to_owned();
-            v.contents = &scratch;
-            let res = self.inner.try_send(&v);
-            // Release unexpectedly huge scratch allocations (e.g. GSO spikes).
-            if scratch.capacity() > 64 * 1024 {
-                scratch.clear();
-                scratch.shrink_to(64 * 1024);
+        let mut scratch = TX_SCRATCH.try_with(Cell::take).unwrap_or_default();
+        self.obfs.encrypt_into(transmit.contents, &mut scratch);
+        let mut v = transmit.to_owned();
+        v.contents = &scratch;
+        let res = self.inner.try_send(&v);
+        // Release unexpectedly huge scratch buffers (e.g. GSO spikes).
+        if scratch.capacity() > 64 * 1024 {
+            scratch.clear();
+            scratch.shrink_to(64 * 1024);
+        }
+        let _ = TX_SCRATCH.try_with(|cell| {
+            // Keep whichever buffer already holds capacity if a re-entrant
+            // call ran while ours was checked out.
+            if cell.take().capacity() < scratch.capacity() {
+                cell.set(scratch);
             }
-            res
-        })
+        });
+        res
     }
 
     fn poll_recv(

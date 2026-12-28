@@ -9,11 +9,7 @@ use rustls::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
-use std::{
-    io,
-    ops::Deref,
-    sync::{Arc, OnceLock},
-};
+use std::{io, ops::Deref, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
@@ -103,7 +99,6 @@ impl Client {
             public_key,
             short_id,
             client_fingerprint,
-            connector: OnceLock::new(),
         }))
     }
 }
@@ -133,26 +128,23 @@ impl Client {
         Ok(config)
     }
 
-    fn connector(&self) -> io::Result<&TlsConnector> {
-        if let Some(cached) = self.connector.get() {
-            return Ok(cached);
-        }
-        let built = TlsConnector::from(Arc::new(self.tls_config()?));
-        Ok(self.connector.get_or_init(|| built))
-    }
-
     /// Connect with Reality TLS and return the concrete `TlsStream` (not
     /// boxed).  Used by XTLS-Vision splice mode so VisionStream can later
     /// bypass the TLS layer for raw-copy.
+    ///
+    /// Note: `RealityConfig` carries per-handshake `auth_key_slot` state in
+    /// the patched rustls fork, so each handshake must build its own
+    /// `ClientConfig` (reusing `global_pki_verifier()` and the cached
+    /// fingerprint profile/provider).
     pub async fn connect_tls<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: S,
     ) -> io::Result<TlsStream<S>> {
-        let connector = self.connector()?;
+        let tls_config = self.tls_config()?;
         let sni: ServerName<'_> = ServerName::try_from(self.sni.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        connector
+        TlsConnector::from(Arc::new(tls_config))
             .connect(sni, stream)
             .await
             .map_err(io::Error::other)
@@ -223,7 +215,6 @@ pub struct ClientInner {
     public_key: [u8; 32],
     short_id: Vec<u8>,
     client_fingerprint: Option<ClientFingerprint>,
-    connector: OnceLock<TlsConnector>,
 }
 
 #[cfg(test)]

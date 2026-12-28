@@ -18,9 +18,9 @@ use crate::app::dispatcher::Tracker;
 /// Number of bytes one direction moves before it cooperatively yields back to
 /// the tokio runtime.
 ///
-/// 256 KiB on 32-bit targets preserves fairness on low-power routers; 1 MiB on
-/// 64-bit targets avoids excessive forced yields and `Instant::now()` calls on
-/// multi-gigabit streams while still yielding >1,000 times/s at 10 Gbps.
+/// 256 KiB on 32-bit targets preserves fairness on low-power routers; 1 MiB
+/// on 64-bit targets avoids excessive forced yields and `Instant::now()` calls
+/// on multi-gigabit streams while still yielding >1,000 times/s at 10 Gbps.
 #[cfg(target_pointer_width = "64")]
 const YIELD_EVERY_BYTES: u64 = 1024 * 1024;
 #[cfg(not(target_pointer_width = "64"))]

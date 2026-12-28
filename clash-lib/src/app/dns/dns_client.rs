@@ -1044,8 +1044,8 @@ async fn build_doh_client(
             .with_no_client_auth();
         cfg.alpn_protocols = vec!["h2".into()];
         if !verify_hostname {
-            cfg.dangerous()
-                .set_certificate_verifier(Arc::new(tls::NoHostnameTlsVerifier::new()));
+            let verifier = Arc::new(tls::NoHostnameTlsVerifier::new());
+            cfg.dangerous().set_certificate_verifier(verifier);
         }
         Arc::new(cfg)
     };
