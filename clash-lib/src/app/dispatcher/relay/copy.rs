@@ -18,18 +18,12 @@ use crate::app::dispatcher::Tracker;
 /// Number of bytes one direction moves before it cooperatively yields back to
 /// the tokio runtime.
 ///
-/// Without this, a CPU-bound proxy stream (e.g. Shadowsocks AES-GCM on a
-/// 78 BogoMIPS ARMv7 dual-core router) can keep a worker thread busy for
-/// tens of milliseconds per `poll_write` call. With 16 concurrent SS flows
-/// (32 directions) on only 2 worker threads, that starves short control
-/// tasks (DNS resolution, API polling, SSH keepalive) which share the same
-/// runtime, manifesting as "speedtest crashes the router / DNS times out".
-///
-/// Yielding every 256 KiB lets the runtime interleave ~60 DNS-sized tasks
-/// per second per flow at 67 Mbit/s while costing only one extra schedule
-/// per ~3 ms of cipher work. The threshold is deliberately a multiple of
-/// the typical 64 KiB tcp-buffer so a single buffer-fill/write cycle is
-/// not interrupted; we yield between cycles, not mid-write.
+/// 256 KiB on 32-bit targets preserves fairness on low-power routers; 1 MiB on
+/// 64-bit targets avoids excessive forced yields and `Instant::now()` calls on
+/// multi-gigabit streams while still yielding >1,000 times/s at 10 Gbps.
+#[cfg(target_pointer_width = "64")]
+const YIELD_EVERY_BYTES: u64 = 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
 const YIELD_EVERY_BYTES: u64 = 256 * 1024;
 
 /// Application-layer idle safety net, independent of TCP keepalive.
@@ -1417,15 +1411,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_copy_buf_bidirectional_oversized_buffer() {
-        // Test buffer larger than YIELD_EVERY_BYTES (256 KiB), e.g. 512 KiB
-        let (mut client_io, mut server_io) = duplex(1024 * 1024);
-        let (mut proxy_client, mut proxy_server) = duplex(1024 * 1024);
+        // Test buffer larger than YIELD_EVERY_BYTES.
+        let buf_size = YIELD_EVERY_BYTES as usize + 64 * 1024;
+        let data_size = buf_size + 128 * 1024;
+        let (mut client_io, mut server_io) = duplex(data_size);
+        let (mut proxy_client, mut proxy_server) = duplex(data_size);
 
         let copy_task = tokio::spawn(async move {
             copy_buf_bidirectional_with_timeout(
                 &mut server_io,
                 &mut proxy_client,
-                512 * 1024,
+                buf_size,
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 None,
@@ -1433,7 +1429,7 @@ mod tests {
             .await
         });
 
-        let data = vec![42u8; 600 * 1024]; // 600 KiB > 256 KiB
+        let data = vec![42u8; data_size];
         let data_clone = data.clone();
 
         let client_task = tokio::spawn(async move {
