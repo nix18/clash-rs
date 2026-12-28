@@ -27,6 +27,7 @@
   - **一次性 `url-test` 测速连接不入 `AnyTLS` 空闲会话池**（[上游 PR #2000](https://github.com/oxi-proxy/clash-rs/pull/2000)）：为 `ProxyHealth::run_url_test` 标记 `ephemeral`（并经 `ProxyConnector` 透传），使一次性测速连接结束后立即关闭，不再残留上百条 30 秒空闲 TLS 会话，也不抢占正常流量的温连接池。
 - **Fork 专属桌面端增强**：
   - **TUN TCP 缓冲区按需调优**：支持通过环境变量 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES`（`16 KiB`–`256 KiB`）限制桌面端每连接 `smoltcp` TCP 缓冲区内存占用。
+  - **Windows 纯 IPv4 网卡 IPv6 绑定修复**：对无 IPv6 地址的网卡直接返回 `AddrNotAvailable` 而不再调用 `IPV6_UNICAST_IF`，避免 Winsock `WSAEINVAL (10022)` 误报 `bind socket to interface failed`，并让 Happy Eyeballs 正常回退 IPv4。
   - **SOCKS5 与 AnyTLS 挂起握手重载收口**：旧监听关闭时静默取消挂起的 `SOCKS5` 握手（不污染 `recent_failures`），并在 `AnyTLS` 入站读取请求头期间保持 `Weak<Dispatcher>`。
   - **4 段版本号与 7 平台桌面发布**：提供完整桌面端预编译产物及 `version.txt`、`SHA256SUMS`、`LICENSE`。
 - **已全部合入上游的 PR（11/11，均已包含在 `v0.14.0`–`v0.14.1`）**：

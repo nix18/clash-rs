@@ -27,6 +27,7 @@ This fork ([nix18/clash-rs](https://github.com/nix18/clash-rs)) tracks upstream 
   - **Bypass `AnyTLS` session pooling on ephemeral URL-test probes** ([upstream PR #2000](https://github.com/oxi-proxy/clash-rs/pull/2000)): marks `ProxyHealth::run_url_test` sessions as `ephemeral` (propagated through `ProxyConnector`) so one-shot delay tests close immediately instead of leaving hundreds of idle TLS sessions parked for 30s or consuming warm traffic sessions.
 - **Fork-specific desktop additions**:
   - **Netstack TUN TCP buffer tuning**: supports `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES` (`16 KiB`–`256 KiB`) to bound per-connection smoltcp TCP buffer usage on desktop hosts.
+  - **Windows IPv4-only interface IPv6 bind guard**: skips `IPV6_UNICAST_IF` on interfaces without an IPv6 address (returning `AddrNotAvailable`) instead of logging Winsock `WSAEINVAL (10022)` bind failures, allowing Happy Eyeballs to fall back to IPv4 cleanly.
   - **SOCKS5 & AnyTLS pending-handshake reload polish**: cancels pending `SOCKS5` handshakes cleanly on listener stop (without polluting `recent_failures`) and keeps `Weak<Dispatcher>` across `AnyTLS` inbound `read_request`.
   - **4-segment desktop versioning & release matrix**: builds 7 desktop targets with `version.txt`, `SHA256SUMS`, and `LICENSE`.
 - **Merged upstream PRs (all 11/11 merged into `v0.14.0`–`v0.14.1`)**:
