@@ -93,16 +93,15 @@ impl GeoData {
                 "invalid geosite matcher, country code is empty".into(),
             )
         })?;
-        let list = self.get(&code).ok_or_else(|| {
+        let list = self.get(&code)?.ok_or_else(|| {
             Error::InvalidConfig(format!(
                 "geosite matcher, country code {code} not found"
             ))
         })?;
         let domains = list
             .domain
-            .iter()
+            .into_iter()
             .filter(|d| attrs.matches(d))
-            .cloned()
             .collect();
         SuccinctMatcherGroup::try_new(domains, not)
     }
