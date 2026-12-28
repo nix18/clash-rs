@@ -39,7 +39,7 @@ pub(crate) async fn handle_inbound_datagram(
 ) {
     let (mut reader, mut writer) = socket.split();
     let dns_writer = writer.clone();
-    let (udp_stream, requests, mut replies) = ChannelDatagram::channel(32);
+    let (udp_stream, requests, mut replies) = ChannelDatagram::channel(256);
 
     let sess = Session {
         network: Network::Udp,
