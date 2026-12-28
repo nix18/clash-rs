@@ -6,8 +6,9 @@ use rustls::{
 use tracing::warn;
 
 use std::{
+    collections::HashMap,
     io,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
 use super::tls_fingerprint::ClientFingerprint;
@@ -21,6 +22,143 @@ static GLOBAL_PKI_VERIFIER: LazyLock<Arc<WebPkiServerVerifier>> =
             .build()
             .expect("default WebPkiServerVerifier must build from GLOBAL_ROOT_STORE")
     });
+
+/// Shared WebPKI verifier backed by `GLOBAL_ROOT_STORE`.
+pub(crate) fn global_pki_verifier() -> Arc<WebPkiServerVerifier> {
+    GLOBAL_PKI_VERIFIER.clone()
+}
+
+fn default_client_config_with_alpn(
+    verifier: Arc<dyn ServerCertVerifier>,
+    alpn: Vec<Vec<u8>>,
+    enable_key_log: bool,
+) -> Arc<ClientConfig> {
+    let mut cfg = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    if !alpn.is_empty() {
+        cfg.alpn_protocols = alpn;
+    }
+    if enable_key_log && std::env::var_os("SSLKEYLOGFILE").is_some() {
+        cfg.key_log = Arc::new(rustls::KeyLogFile::new());
+    }
+    Arc::new(cfg)
+}
+
+static SHARED_DEFAULT_TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+    default_client_config_with_alpn(global_pki_verifier(), Vec::new(), true)
+});
+
+static SHARED_DOT_TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+    default_client_config_with_alpn(
+        global_pki_verifier(),
+        vec![b"dot".to_vec(), b"h2".to_vec()],
+        false,
+    )
+});
+
+static SHARED_DOH_TLS: LazyLock<Arc<ClientConfig>> = LazyLock::new(|| {
+    default_client_config_with_alpn(
+        global_pki_verifier(),
+        vec![b"h2".to_vec()],
+        false,
+    )
+});
+
+static SHARED_DOH_NO_HOSTNAME_TLS: LazyLock<Arc<ClientConfig>> =
+    LazyLock::new(|| {
+        default_client_config_with_alpn(
+            Arc::new(NoHostnameTlsVerifier::new()),
+            vec![b"h2".to_vec()],
+            false,
+        )
+    });
+
+/// Shared default TLS client config for outbound HTTP, URL-test, and ShadowTLS.
+pub(crate) fn shared_default_client_config() -> Arc<ClientConfig> {
+    if std::env::var_os("SSLKEYLOGFILE").is_some() {
+        return default_client_config_with_alpn(
+            global_pki_verifier(),
+            Vec::new(),
+            true,
+        );
+    }
+    SHARED_DEFAULT_TLS.clone()
+}
+
+/// Shared TLS client config for DoT upstreams.
+pub(crate) fn shared_dot_client_config() -> Arc<ClientConfig> {
+    SHARED_DOT_TLS.clone()
+}
+
+/// Shared TLS client config for DoH upstreams.
+pub(crate) fn shared_doh_client_config(verify_hostname: bool) -> Arc<ClientConfig> {
+    if verify_hostname {
+        SHARED_DOH_TLS.clone()
+    } else {
+        SHARED_DOH_NO_HOSTNAME_TLS.clone()
+    }
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct ProxyTlsCacheKey {
+    skip_cert_verify: bool,
+    fingerprint: Option<String>,
+    alpn: Vec<Vec<u8>>,
+    client_fingerprint: Option<ClientFingerprint>,
+}
+
+static PROXY_TLS_CACHE: LazyLock<Mutex<HashMap<ProxyTlsCacheKey, Weak<ClientConfig>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Interns immutable proxy `ClientConfig`s (without mTLS) via `Weak` entries
+/// so large proxy lists share configs and session caches instead of creating
+/// hundreds of independent `ClientSessionMemoryCache(256)` instances.
+pub(crate) fn shared_proxy_client_config(
+    skip_cert_verify: bool,
+    fingerprint: Option<String>,
+    alpn: Vec<Vec<u8>>,
+    client_fingerprint: Option<ClientFingerprint>,
+) -> io::Result<Arc<ClientConfig>> {
+    let normalized_fp = fingerprint
+        .filter(|x| !x.is_empty())
+        .map(|x| x.trim().replace(':', "").to_ascii_lowercase());
+    let key = ProxyTlsCacheKey {
+        skip_cert_verify: skip_cert_verify && normalized_fp.is_none(),
+        fingerprint: normalized_fp.clone(),
+        alpn: alpn.clone(),
+        client_fingerprint,
+    };
+
+    if let Ok(guard) = PROXY_TLS_CACHE.lock()
+        && let Some(weak) = guard.get(&key)
+        && let Some(cfg) = weak.upgrade()
+    {
+        return Ok(cfg);
+    }
+
+    let verifier = Arc::new(DefaultTlsVerifier::new(
+        normalized_fp,
+        skip_cert_verify,
+    ));
+    let mut tls_config =
+        build_tls_client_config(verifier, None, None, client_fingerprint)?;
+    if !alpn.is_empty() {
+        tls_config.alpn_protocols = alpn;
+    }
+    let cfg = Arc::new(tls_config);
+
+    if let Ok(mut guard) = PROXY_TLS_CACHE.lock() {
+        guard.retain(|_, v| v.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        guard.insert(key, Arc::downgrade(&cfg));
+    }
+
+    Ok(cfg)
+}
 
 fn global_root_store() -> Arc<RootCertStore> {
     let root_store = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();

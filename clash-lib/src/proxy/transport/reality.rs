@@ -9,12 +9,16 @@ use rustls::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
-use std::{io, ops::Deref, sync::Arc};
+use std::{
+    io,
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{
     common::{
-        tls::{GLOBAL_ROOT_STORE, client_config_builder},
+        tls::{client_config_builder, global_pki_verifier},
         tls_fingerprint::ClientFingerprint,
     },
     proxy::{
@@ -22,6 +26,7 @@ use crate::{
         transport::{
             Transport, VisionOptions,
             splice_tls::{SplicableTlsStream, record_reads},
+            tls::LazyReadAhead,
         },
     },
 };
@@ -36,11 +41,10 @@ struct RejectNonRealityCert {
 }
 
 impl RejectNonRealityCert {
-    fn new() -> io::Result<Arc<Self>> {
-        let signatures = WebPkiServerVerifier::builder(GLOBAL_ROOT_STORE.clone())
-            .build()
-            .map_err(io::Error::other)?;
-        Ok(Arc::new(Self { signatures }))
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            signatures: global_pki_verifier(),
+        })
     }
 }
 
@@ -99,6 +103,7 @@ impl Client {
             public_key,
             short_id,
             client_fingerprint,
+            connector: OnceLock::new(),
         }))
     }
 }
@@ -117,7 +122,7 @@ impl Client {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
         let mut config = client_config_builder(
-            RejectNonRealityCert::new()?,
+            RejectNonRealityCert::new(),
             self.client_fingerprint,
         )?
         .with_reality(reality)
@@ -128,6 +133,14 @@ impl Client {
         Ok(config)
     }
 
+    fn connector(&self) -> io::Result<&TlsConnector> {
+        if let Some(cached) = self.connector.get() {
+            return Ok(cached);
+        }
+        let built = TlsConnector::from(Arc::new(self.tls_config()?));
+        Ok(self.connector.get_or_init(|| built))
+    }
+
     /// Connect with Reality TLS and return the concrete `TlsStream` (not
     /// boxed).  Used by XTLS-Vision splice mode so VisionStream can later
     /// bypass the TLS layer for raw-copy.
@@ -135,11 +148,11 @@ impl Client {
         &self,
         stream: S,
     ) -> io::Result<TlsStream<S>> {
-        let tls_config = self.tls_config()?;
+        let connector = self.connector()?;
         let sni: ServerName<'_> = ServerName::try_from(self.sni.clone())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        TlsConnector::from(std::sync::Arc::new(tls_config))
+        connector
             .connect(sni, stream)
             .await
             .map_err(io::Error::other)
@@ -149,7 +162,7 @@ impl Client {
 #[async_trait]
 impl Transport for Client {
     async fn proxy_stream(&self, stream: AnyStream) -> io::Result<AnyStream> {
-        self.connect_tls(stream)
+        self.connect_tls(LazyReadAhead::new(stream))
             .await
             .map(|x| Box::new(x) as AnyStream)
     }
@@ -210,6 +223,7 @@ pub struct ClientInner {
     public_key: [u8; 32],
     short_id: Vec<u8>,
     client_fingerprint: Option<ClientFingerprint>,
+    connector: OnceLock<TlsConnector>,
 }
 
 #[cfg(test)]

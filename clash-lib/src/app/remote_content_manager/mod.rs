@@ -3,7 +3,7 @@ use crate::{
     app::net::OutboundInterface,
     common::{
         singleflight::SingleFlight, socket_mark::SocketMark,
-        timed_future::TimedFuture, tls::GLOBAL_ROOT_STORE,
+        timed_future::TimedFuture,
         utils::serialize_duration,
     },
     proxy::{AnyOutboundHandler, AnyStream, OutboundHandler, OutboundType},
@@ -855,17 +855,9 @@ impl ProxyHealth {
             let stream: AnyStream = match uri.scheme_str() {
                 Some("http") => stream,
                 Some("https") => {
-                    let mut tls_config = rustls::ClientConfig::builder()
-                        .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-                        .with_no_client_auth();
-
-                    if std::env::var("SSLKEYLOGFILE").is_ok() {
-                        debug!("Enabling TLS key logging");
-                        tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
-                    }
-
-                    let connector =
-                        tokio_rustls::TlsConnector::from(Arc::new(tls_config));
+                    let connector = tokio_rustls::TlsConnector::from(
+                        crate::common::tls::shared_default_client_config(),
+                    );
 
                     let (stream, delay) = tokio::time::timeout_at(
                         deadline,
