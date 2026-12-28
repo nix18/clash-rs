@@ -113,7 +113,8 @@ mod tests {
 
     #[test]
     #[tracing_test::traced_test]
-    fn ipv6_bind_rejects_ipv4_only_interface_without_setsockopt() -> anyhow::Result<()> {
+    fn ipv6_bind_rejects_ipv4_only_interface_without_setsockopt()
+    -> anyhow::Result<()> {
         let iface: OutboundInterface = NetworkInterface::show()?
             .into_iter()
             .find(|iface| {
@@ -137,8 +138,9 @@ mod tests {
         });
 
         let v6_socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
-        let err = must_bind_socket_on_interface(&v6_socket, &ipv4_only, Domain::IPV6)
-            .expect_err("IPv6 bind on an IPv4-only interface must fail early");
+        let err =
+            must_bind_socket_on_interface(&v6_socket, &ipv4_only, Domain::IPV6)
+                .expect_err("IPv6 bind on an IPv4-only interface must fail early");
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
         assert!(err.to_string().contains("has no IPv6 address"));
 
