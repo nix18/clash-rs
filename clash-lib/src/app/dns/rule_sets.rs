@@ -4,11 +4,8 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
-use crate::{
-    app::remote_content_manager::providers::rule_provider::{
-        RuleProvider, ThreadSafeRuleProvider,
-    },
-    session::{Session, SocksAddr},
+use crate::app::remote_content_manager::providers::rule_provider::{
+    RuleProvider, ThreadSafeRuleProvider,
 };
 
 type WeakRuleProvider = Weak<dyn RuleProvider + Send + Sync>;
@@ -31,29 +28,23 @@ impl RuleSets {
 
     /// Whether any of the rule sets `names` contains `domain`.
     pub fn matches(&self, names: &[String], domain: &str) -> bool {
-        self.search(names, || SocksAddr::Domain(domain.to_owned(), 0))
-    }
-
-    /// Whether any of the rule sets `names` contains `ip`.
-    pub fn matches_ip(&self, names: &[String], ip: IpAddr) -> bool {
-        self.search(names, || SocksAddr::Ip((ip, 0).into()))
-    }
-
-    fn search(
-        &self,
-        names: &[String],
-        destination: impl FnOnce() -> SocksAddr,
-    ) -> bool {
         let Some(providers) = self.0.get().filter(|_| !names.is_empty()) else {
             return false;
-        };
-        let sess = Session {
-            destination: destination(),
-            ..Default::default()
         };
         names
             .iter()
             .filter_map(|name| providers.get(name)?.upgrade())
-            .any(|provider| provider.search(&sess))
+            .any(|provider| provider.search_domain(domain))
+    }
+
+    /// Whether any of the rule sets `names` contains `ip`.
+    pub fn matches_ip(&self, names: &[String], ip: IpAddr) -> bool {
+        let Some(providers) = self.0.get().filter(|_| !names.is_empty()) else {
+            return false;
+        };
+        names
+            .iter()
+            .filter_map(|name| providers.get(name)?.upgrade())
+            .any(|provider| provider.search_ip(ip))
     }
 }
