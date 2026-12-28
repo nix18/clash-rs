@@ -39,6 +39,7 @@ pub struct HandlerOptions {
 pub struct Handler {
     opts: HandlerOptions,
     ctx: Arc<shadowsocks::context::Context>,
+    server_cfg: std::sync::OnceLock<ServerConfig>,
     connector: std::sync::OnceLock<Arc<dyn RemoteConnector>>,
 }
 
@@ -57,6 +58,7 @@ impl Handler {
         Self {
             opts,
             ctx: Context::new_shared(ServerType::Local),
+            server_cfg: Default::default(),
             connector: Default::default(),
         }
     }
@@ -76,7 +78,7 @@ impl Handler {
         let stream = ProxyClientStream::from_stream(
             self.ctx.clone(),
             stream,
-            &cfg,
+            cfg,
             (sess.destination.host(), sess.destination.port()),
         );
 
@@ -86,13 +88,17 @@ impl Handler {
         ))))
     }
 
-    fn server_config(&self) -> Result<ServerConfig, io::Error> {
-        ServerConfig::new(
+    fn server_config(&self) -> Result<&ServerConfig, io::Error> {
+        if let Some(cfg) = self.server_cfg.get() {
+            return Ok(cfg);
+        }
+        let cfg = ServerConfig::new(
             (self.opts.server.to_owned(), self.opts.port),
             self.opts.password.to_owned(),
             map_cipher(self.opts.cipher.as_str())?,
         )
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Ok(self.server_cfg.get_or_init(|| cfg))
     }
 }
 
@@ -177,7 +183,7 @@ impl OutboundHandler for Handler {
         let socket = ProxySocket::from_socket(
             UdpSocketType::Client,
             self.ctx.clone(),
-            &cfg,
+            cfg,
             ShadowsocksUdpIo::new(socket),
         );
         let d = PacketDatagram::new(ShadowsocksPacketIo::new(socket, server_addr));

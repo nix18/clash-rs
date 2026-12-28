@@ -40,8 +40,13 @@ const SYNACK_TIMEOUT: Duration = Duration::from_secs(5);
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The scheme for new sessions. The server may replace it.
-#[derive(Default)]
 pub(super) struct CurrentPadding(Mutex<Arc<PaddingScheme>>);
+
+impl Default for CurrentPadding {
+    fn default() -> Self {
+        Self(Mutex::new(PaddingScheme::shared_default()))
+    }
+}
 
 impl CurrentPadding {
     pub(super) fn get(&self) -> Arc<PaddingScheme> {

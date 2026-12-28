@@ -1,7 +1,11 @@
 //! AnyTLS padding scheme: how the first packets of a session are split and
 //! padded.
 
-use std::{collections::HashMap, ops::RangeInclusive};
+use std::{
+    collections::HashMap,
+    ops::RangeInclusive,
+    sync::{Arc, LazyLock},
+};
 
 use crate::common::utils::{md5_str, rand_range};
 
@@ -59,7 +63,16 @@ impl Default for PaddingScheme {
     }
 }
 
+static DEFAULT_PADDING_SCHEME: LazyLock<Arc<PaddingScheme>> =
+    LazyLock::new(|| Arc::new(PaddingScheme::default()));
+
 impl PaddingScheme {
+    /// Shared default scheme so large AnyTLS proxy lists avoid parsing
+    /// `DEFAULT_SCHEME` and allocating a `HashMap` per node.
+    pub(super) fn shared_default() -> Arc<Self> {
+        DEFAULT_PADDING_SCHEME.clone()
+    }
+
     /// `None` without a valid `stop`. Like anytls-go, skips invalid sizes.
     pub(super) fn parse(raw: &[u8]) -> Option<Self> {
         let entries: HashMap<_, _> = std::str::from_utf8(raw)
