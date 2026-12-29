@@ -297,11 +297,8 @@ mod tests {
         else {
             panic!("expected TUN DNS destinations");
         };
-        assert!(
-            targets
-                .iter()
-                .any(|target| target == &"[fdfe:dcba:9876::2]:53".parse().unwrap())
-        );
+        let expected_v6: SocketAddr = "[fdfe:dcba:9876::2]:53".parse().unwrap();
+        assert!(targets.contains(&expected_v6));
 
         disable_ipv6(&mut config);
 
@@ -328,11 +325,8 @@ mod tests {
             panic!("expected TUN DNS destinations");
         };
         assert!(targets.iter().all(|target| target.is_ipv4()));
-        assert!(
-            targets
-                .iter()
-                .any(|target| target == &"198.18.0.2:53".parse().unwrap())
-        );
+        let expected_v4: SocketAddr = "198.18.0.2:53".parse().unwrap();
+        assert!(targets.contains(&expected_v4));
         assert!(config.tun.dns_hijack);
         #[cfg(windows)]
         assert!(config.tun.strict_route_ipv6_exclusions.is_empty());
