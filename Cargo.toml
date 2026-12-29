@@ -26,6 +26,42 @@ strip = "symbols"
 debug = 0
 panic = "abort"
 
+# Optimize hot packet/crypto/framing data-plane crates for speed (enabling LLVM
+# auto-vectorization and loop unrolling) while keeping cold/heavy crates
+# (wasmtime, arti, tailscale, CLI, API) size-optimized at `opt-level = "z"`.
+[profile.release.package.clash-lib]
+opt-level = 3
+[profile.release.package.watfaq-netstack]
+opt-level = 3
+[profile.release.package.oxi-tun]
+opt-level = 3
+[profile.release.package.watfaq-dns]
+opt-level = 3
+[profile.release.package.smoltcp]
+opt-level = 3
+[profile.release.package.shadowsocks]
+opt-level = 3
+[profile.release.package.shadowsocks-crypto]
+opt-level = 3
+[profile.release.package.blake2]
+opt-level = 3
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.rustls]
+opt-level = 3
+[profile.release.package.h2]
+opt-level = 3
+[profile.release.package.quinn-proto]
+opt-level = 3
+[profile.release.package.quinn]
+opt-level = 3
+[profile.release.package.tokio-tungstenite]
+opt-level = 3
+[profile.release.package.tungstenite]
+opt-level = 3
+[profile.release.package.aho-corasick]
+opt-level = 3
+
 [profile.detailed-release]
 inherits = "release"
 opt-level = 1
