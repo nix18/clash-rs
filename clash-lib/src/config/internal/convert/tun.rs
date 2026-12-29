@@ -125,24 +125,36 @@ pub(crate) fn disable_ipv6(config: &mut config::Config) {
         .tun
         .routes
         .retain(|route| matches!(route, IpNet::V4(_)));
-    #[cfg(windows)]
-    config.tun.strict_route_ipv6_exclusions.clear();
     if let config::TunDnsHijack::Destinations(targets) = &config.tun.dns_interception
     {
-        let targets: Vec<SocketAddr> = targets
-            .iter()
-            .copied()
-            .filter(|target| target.is_ipv4())
-            .collect();
-        config.tun.dns_interception = if targets.is_empty() {
+        let mut ipv4_targets = Vec::with_capacity(targets.len());
+        for &target in targets.iter() {
+            let mapped = match target {
+                SocketAddr::V4(_) => Some(target),
+                SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                    Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, v6.port())))
+                }
+                SocketAddr::V6(_) => None,
+            };
+            if let Some(addr) = mapped
+                && !ipv4_targets.contains(&addr)
+            {
+                ipv4_targets.push(addr);
+            }
+        }
+        config.tun.dns_interception = if ipv4_targets.is_empty() {
             config::TunDnsHijack::Disabled
         } else {
-            config::TunDnsHijack::Destinations(targets.into())
+            config::TunDnsHijack::Destinations(ipv4_targets.into())
         };
     }
     config.tun.dns_hijack = config.tun.dns_interception.is_enabled();
+    if !config.tun.dns_hijack {
+        config.tun.dns_mode = Some(def::TunDnsMode::Disabled);
+    }
     config.dns.tun_dns.retain(|ip| ip.is_ipv4());
     config.dns.tun_reserved_ips.retain(|ip| ip.is_ipv4());
+    config.dns.fake_ip_range6.0 = None;
 }
 
 fn dns_targets(
@@ -328,8 +340,38 @@ mod tests {
         let expected_v4: SocketAddr = "198.18.0.2:53".parse().unwrap();
         assert!(targets.contains(&expected_v4));
         assert!(config.tun.dns_hijack);
+        assert!(config.dns.fake_ip_range6.0.is_none());
         #[cfg(windows)]
-        assert!(config.tun.strict_route_ipv6_exclusions.is_empty());
+        assert_eq!(config.tun.strict_route_ipv6_exclusions.len(), 2);
+
+        // Unspecified IPv6 wildcard `[::]:53` must rewrite to `0.0.0.0:53`.
+        let mut wildcard = Config::Str(
+            "ipv6: true\ndns: {enable: true, nameserver: [127.0.0.1]}\ntun: \
+             {enable: true, stack: mixed, dns-hijack: ['[::]:53']}"
+                .into(),
+        )
+        .try_parse_strict()
+        .unwrap();
+        disable_ipv6(&mut wildcard);
+        let config::TunDnsHijack::Destinations(targets) =
+            &wildcard.tun.dns_interception
+        else {
+            panic!("expected IPv4 wildcard DNS hijack");
+        };
+        let expected_any: SocketAddr = "0.0.0.0:53".parse().unwrap();
+        assert_eq!(targets.as_ref(), &[expected_any]);
+
+        // IPv6-only explicit hijack target must also disable dns_mode.
+        let mut v6_only_dns = Config::Str(
+            "ipv6: true\ndns: {enable: true, nameserver: [127.0.0.1]}\ntun: \
+             {enable: true, stack: mixed, dns-hijack: ['[2001:db8::53]:53']}"
+                .into(),
+        )
+        .try_parse_strict()
+        .unwrap();
+        disable_ipv6(&mut v6_only_dns);
+        assert!(!v6_only_dns.tun.dns_hijack);
+        assert_eq!(v6_only_dns.tun.dns_mode, Some(def::TunDnsMode::Disabled));
     }
 
     #[test]

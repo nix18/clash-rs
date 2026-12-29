@@ -263,6 +263,7 @@ pub(crate) async fn create_components(
         && config.tun.gateway_v6.is_some()
         && let Some(iface) = default_interface.as_ref()
         && iface.addr_v6.is_none()
+        && iface.addr_v4.is_some()
     {
         info!(
             "disabling TUN IPv6 because outbound interface {} has no IPv6 address",
