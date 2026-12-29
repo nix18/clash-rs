@@ -451,7 +451,8 @@ mod tests {
         ];
         assert!(GeoData::decode(&bad_utf8_attr).is_err());
 
-        // Wrong wire type for GeoSite.domain (varint instead of length-delimited).
+        // Wrong wire type for GeoSite.domain (varint instead of
+        // length-delimited).
         let bad_domain_wt = [
             0x0a, 0x06, // GeoSiteList.entry len=6
             0x0a, 0x02, b'c', b'n', // country_code = "cn"
