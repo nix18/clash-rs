@@ -33,6 +33,7 @@
     - `StatisticsManager` 全局流量原子计数 64 字节缓存行对齐、`ProxyQualityStats` O(1) 序列号索引、HTTP `CONNECT` 空预读零拷贝直通（恢复 Linux `splice()` 并免除 `BiLock`）、扩容 H2/XHTTP（桌面 8 MiB/16 MiB，iOS/tvOS 1 MiB/2 MiB）与 WireGuard（256 KiB + CUBIC）流控窗口、gRPC 栈编码头与零拷贝接收、缓存 Shadowsocks `ServerConfig`/Trojan SHA-224/AnyTLS 默认 Padding、优化 Hysteria2 Salamander（预哈希 + 32 字节块 XOR + 线程本地复用缓冲）、UDP 温路径延迟分配、TUN/TProxy UDP 队列扩至 256、`clash-netstack` `LockFreeRingBuffer` 零清零直读 `ReadBuf`（消除混叠 UB），以及核心数据面 crate 定向 `opt-level = 3`。
   - **TUN TCP 缓冲区按需调优**：支持通过环境变量 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES`（`16 KiB`–`256 KiB`）限制桌面端每连接 `smoltcp` TCP 缓冲区内存占用。
   - **Windows 纯 IPv4 网卡 IPv6 绑定修复**：对无 IPv6 地址的网卡直接返回 `AddrNotAvailable` 而不再调用 `IPV6_UNICAST_IF`，避免 Winsock `WSAEINVAL (10022)` 误报 `bind socket to interface failed`，并让 Happy Eyeballs 正常回退 IPv4。
+  - **纯 IPv4 出口下自动关闭 TUN IPv6 接管（`v0.14.1.6`）**：TUN 已配置 IPv6 网关但解析出的出口网卡无可用 IPv6 地址时，自动移除 TUN 的 IPv6 接管配置（`gateway-v6`、IPv6 路由、IPv6 DNS 劫持目标以及 TUN DNS/保留 IP），保留 IPv4 TUN、DNS 与路由不变；客户端 IPv6 请求快速失败并回退 IPv4，不再出现 TUN 本地接受连接后出站失败导致的 `ERR_CONNECTION_CLOSED`。
   - **SOCKS5 与 AnyTLS 挂起握手重载收口**：旧监听关闭时静默取消挂起的 `SOCKS5` 握手（不污染 `recent_failures`），并在 `AnyTLS` 入站读取请求头期间保持 `Weak<Dispatcher>`。
   - **4 段版本号与 7 平台桌面发布**：提供完整桌面端预编译产物及 `version.txt`、`SHA256SUMS`、`LICENSE`。
 - **已全部合入上游的 PR（11/11，均已包含在 `v0.14.0`–`v0.14.1`）**：
