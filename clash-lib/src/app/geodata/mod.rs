@@ -306,9 +306,10 @@ mod tests {
         assert_eq!(cn.domain[0].value, "example.cn");
         assert!(sites.get("missing")?.is_none());
 
-        // Truncated entry and wrong wire type on field 1 must fail decoding.
+        // Truncated entry and field-1 wire-type mismatches must fail decode.
         assert!(GeoData::decode(&bytes[..bytes.len() - 2]).is_err());
         assert!(GeoData::decode(&[0x08, 0x01]).is_err());
+        assert!(GeoData::decode(&[0x0a, 0x02, 0x08, 0x01]).is_err());
 
         // Invalid regex must be rejected by validate().
         let bad_regex = GeoSiteList {

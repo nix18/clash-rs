@@ -550,22 +550,11 @@ mod tests {
             stats.record(run, std::slice::from_ref(&p), id, None, true);
         }
         record(old);
-        stats.record_first_response(
-            run,
-            std::slice::from_ref(&p),
-            first_id,
-            12.0,
-        );
-        stats.record_first_response(
-            run,
-            std::slice::from_ref(&p),
-            last_id,
-            34.0,
-        );
+        stats.record_first_response(run, std::slice::from_ref(&p), first_id, 12.0);
+        stats.record_first_response(run, std::slice::from_ref(&p), last_id, 34.0);
         let hist = stats.history(&p.0, |_| LiveTraffic::new());
         assert_eq!(
-            hist.as_ref()
-                .map(|h| (h.proxy.successes, h.samples.len())),
+            hist.as_ref().map(|h| (h.proxy.successes, h.samples.len())),
             Some((SAMPLE_CAPACITY as u64 + 10, SAMPLE_CAPACITY))
         );
         assert_eq!(

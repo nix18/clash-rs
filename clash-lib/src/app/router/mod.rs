@@ -477,8 +477,8 @@ impl Router {
     /// Look up country code and ASN for an IP address.
     /// Uses `country_mmdb` for the ISO 3166-1 alpha-2 country code.
     /// For ASN, tries `asn_mmdb.lookup_asn()` first for the org name and AS
-    /// number, falling back to `asn_mmdb.lookup_country()` only when `asn_mmdb`
-    /// has no ASN record (e.g. Country.mmdb configured in the `asn_mmdb` slot).
+    /// number, falling back to `asn_mmdb.lookup_country()` only when no ASN
+    /// record is present (e.g. Country.mmdb in the `asn_mmdb` slot).
     fn populate_geo_for_ip(
         ip: std::net::IpAddr,
         country_mmdb: &Option<MmdbLookup>,

@@ -4,7 +4,7 @@ use std::{
 };
 
 pub struct LockFreeRingBuffer {
-    buffer: UnsafeCell<Box<[u8]>>,
+    buffer: Box<[UnsafeCell<u8>]>,
     capacity: usize,
     write_pos: AtomicUsize, // Only TCP thread writes
     read_pos: AtomicUsize,  // Only app thread reads
@@ -15,8 +15,10 @@ unsafe impl Sync for LockFreeRingBuffer {}
 
 impl LockFreeRingBuffer {
     pub fn new(capacity: usize) -> Self {
+        let mut storage = Vec::with_capacity(capacity);
+        storage.resize_with(capacity, || UnsafeCell::new(0));
         Self {
-            buffer: UnsafeCell::new(vec![0u8; capacity].into_boxed_slice()),
+            buffer: storage.into_boxed_slice(),
             capacity,
             write_pos: AtomicUsize::new(0),
             read_pos: AtomicUsize::new(0),
@@ -41,7 +43,7 @@ impl LockFreeRingBuffer {
         }
 
         unsafe {
-            let base = (*self.buffer.get()).as_mut_ptr();
+            let base = UnsafeCell::raw_get(self.buffer.as_ptr());
 
             // Handle wrap-around using strictly disjoint sub-slices.
             if write_pos + to_write <= self.capacity {
@@ -81,7 +83,7 @@ impl LockFreeRingBuffer {
         }
 
         unsafe {
-            let base = (*self.buffer.get()).as_ptr();
+            let base = UnsafeCell::raw_get(self.buffer.as_ptr()).cast_const();
             if read_pos + to_read <= self.capacity {
                 dst.put_slice(std::slice::from_raw_parts(
                     base.add(read_pos),
@@ -124,7 +126,7 @@ impl LockFreeRingBuffer {
         }
 
         unsafe {
-            let base = (*self.buffer.get()).as_ptr();
+            let base = UnsafeCell::raw_get(self.buffer.as_ptr()).cast_const();
 
             // Handle wrap-around using strictly disjoint sub-slices.
             if read_pos + to_read <= self.capacity {
@@ -181,7 +183,7 @@ mod tests {
         // Only the 10 copied bytes should be marked initialized, not 64.
         assert_eq!(out.initialized().len(), 10);
 
-        // Wrap around the end of the 16-byte ring (read_pos=10, write_pos=10).
+        // Wrap around the 16-byte ring (read_pos=10, write_pos=10).
         assert_eq!(rb.enqueue_slice(b"abcdefghijkl"), 12);
         let mut out2 = ReadBuf::uninit(&mut storage);
         assert_eq!(rb.dequeue_to_read_buf(&mut out2), 12);

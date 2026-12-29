@@ -117,11 +117,14 @@ impl AsyncUdpSocket for Salamander {
             scratch.shrink_to(64 * 1024);
         }
         let _ = TX_SCRATCH.try_with(|cell| {
-            // Keep whichever buffer already holds capacity if a re-entrant
+            // Keep whichever buffer holds larger capacity if a re-entrant
             // call ran while ours was checked out.
-            if cell.take().capacity() < scratch.capacity() {
-                cell.set(scratch);
-            }
+            let existing = cell.take();
+            cell.set(if existing.capacity() >= scratch.capacity() {
+                existing
+            } else {
+                scratch
+            });
         });
         res
     }
