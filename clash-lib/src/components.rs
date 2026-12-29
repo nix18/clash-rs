@@ -265,8 +265,7 @@ pub(crate) async fn create_components(
         && iface.addr_v6.is_none()
     {
         info!(
-            "disabling TUN IPv6 because outbound interface {} has no IPv6 \
-             address",
+            "disabling TUN IPv6 because outbound interface {} has no IPv6 address",
             iface.name
         );
         config::internal::disable_tun_ipv6(&mut config);

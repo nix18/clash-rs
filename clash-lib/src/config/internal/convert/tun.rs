@@ -127,8 +127,7 @@ pub(crate) fn disable_ipv6(config: &mut config::Config) {
         .retain(|route| matches!(route, IpNet::V4(_)));
     #[cfg(windows)]
     config.tun.strict_route_ipv6_exclusions.clear();
-    if let config::TunDnsHijack::Destinations(targets) =
-        &config.tun.dns_interception
+    if let config::TunDnsHijack::Destinations(targets) = &config.tun.dns_interception
     {
         let targets: Vec<SocketAddr> = targets
             .iter()
