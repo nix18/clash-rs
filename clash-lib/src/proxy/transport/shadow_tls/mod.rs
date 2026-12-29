@@ -1,6 +1,10 @@
 use async_trait::async_trait;
 use rand::{RngExt, distr::Distribution};
-use std::{io, ptr::copy_nonoverlapping};
+use std::{
+    io,
+    ptr::copy_nonoverlapping,
+    sync::{Arc, OnceLock},
+};
 use stream::{HandshakeCodec, verified_stream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -120,8 +124,27 @@ impl Transport for Client {
     }
 }
 
+fn shadow_tls_client_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut config = rustls::ClientConfig::builder()
+                .dangerous()
+                .with_custom_certificate_verifier(
+                    crate::common::tls::global_pki_verifier(),
+                )
+                .with_no_client_auth();
+            // ShadowTLS v3 rewrites ClientHello's session ID after rustls
+            // computes TLS 1.3 PSK binders; disabling resumption keeps this
+            // config isolated from HTTPS tickets and prevents IncorrectBinder.
+            config.resumption = rustls::client::Resumption::disabled();
+            Arc::new(config)
+        })
+        .clone()
+}
+
 fn new_connector() -> TlsConnector {
-    TlsConnector::from(crate::common::tls::shared_default_client_config())
+    TlsConnector::from(shadow_tls_client_config())
 }
 
 /// Take a slice of tls message[5..] and returns signed session id.
@@ -178,4 +201,19 @@ async fn fake_request<S: AsyncRead + AsyncWrite + Unpin>(
     // read until eof
     tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shadow_tls_config_is_cached_and_isolated_from_https() {
+        crate::setup_default_crypto_provider();
+        let a = shadow_tls_client_config();
+        let b = shadow_tls_client_config();
+        let shared_https = crate::common::tls::shared_default_client_config();
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &shared_https));
+    }
 }
