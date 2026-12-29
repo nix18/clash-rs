@@ -66,41 +66,132 @@ impl GeoDataLookupTrait for GeoData {
     }
 }
 
-/// Extract field 1 (`country_code`) from a raw serialized `GeoSite` message
-/// without decoding its `domain` list.
-fn scan_country_code(mut entry: &[u8]) -> Result<Option<String>, Error> {
+fn decode_len_slice<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], Error> {
+    let len = decode_varint(buf)
+        .map_err(|x| Error::InvalidConfig(format!("geosite decode failed: {x}")))?;
+    let len = usize::try_from(len).map_err(|_| {
+        Error::InvalidConfig("geosite decode failed: entry too large".into())
+    })?;
+    if len > buf.len() {
+        return Err(Error::InvalidConfig(
+            "geosite decode failed: truncated field".into(),
+        ));
+    }
+    let (head, rest) = buf.split_at(len);
+    *buf = rest;
+    Ok(head)
+}
+
+fn decode_utf8_field<'a>(
+    wire_type: WireType,
+    buf: &mut &'a [u8],
+) -> Result<&'a str, Error> {
+    if wire_type != WireType::LengthDelimited {
+        return Err(Error::InvalidConfig(
+            "geosite decode failed: invalid string wire type".into(),
+        ));
+    }
+    let bytes = decode_len_slice(buf)?;
+    std::str::from_utf8(bytes)
+        .map_err(|x| Error::InvalidConfig(format!("geosite decode failed: {x}")))
+}
+
+fn validate_attribute(mut buf: &[u8], ctx: &DecodeContext) -> Result<(), Error> {
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf).map_err(|x| {
+            Error::InvalidConfig(format!("geosite decode failed: {x}"))
+        })?;
+        match tag {
+            1 => {
+                decode_utf8_field(wire_type, &mut buf)?;
+            }
+            2 | 3 => {
+                if wire_type != WireType::Varint {
+                    return Err(Error::InvalidConfig(
+                        "geosite decode failed: invalid attribute wire type".into(),
+                    ));
+                }
+                decode_varint(&mut buf).map_err(|x| {
+                    Error::InvalidConfig(format!("geosite decode failed: {x}"))
+                })?;
+            }
+            _ => {
+                skip_field(wire_type, tag, &mut buf, ctx.clone()).map_err(|x| {
+                    Error::InvalidConfig(format!("geosite decode failed: {x}"))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_domain(mut buf: &[u8], ctx: &DecodeContext) -> Result<(), Error> {
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf).map_err(|x| {
+            Error::InvalidConfig(format!("geosite decode failed: {x}"))
+        })?;
+        match tag {
+            1 => {
+                if wire_type != WireType::Varint {
+                    return Err(Error::InvalidConfig(
+                        "geosite decode failed: invalid domain type wire type"
+                            .into(),
+                    ));
+                }
+                decode_varint(&mut buf).map_err(|x| {
+                    Error::InvalidConfig(format!("geosite decode failed: {x}"))
+                })?;
+            }
+            2 => {
+                decode_utf8_field(wire_type, &mut buf)?;
+            }
+            3 => {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(Error::InvalidConfig(
+                        "geosite decode failed: invalid attribute wire type".into(),
+                    ));
+                }
+                let attr = decode_len_slice(&mut buf)?;
+                validate_attribute(attr, ctx)?;
+            }
+            _ => {
+                skip_field(wire_type, tag, &mut buf, ctx.clone()).map_err(|x| {
+                    Error::InvalidConfig(format!("geosite decode failed: {x}"))
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract field 1 (`country_code`) and validate every `Domain` / `Attribute`
+/// sub-message on the wire without allocating a decoded AST.
+fn scan_and_validate_entry(mut entry: &[u8]) -> Result<Option<String>, Error> {
     let ctx = DecodeContext::default();
     let mut code = None;
     while !entry.is_empty() {
         let (tag, wire_type) = decode_key(&mut entry).map_err(|x| {
             Error::InvalidConfig(format!("geosite decode failed: {x}"))
         })?;
-        if tag == 1 {
-            if wire_type != WireType::LengthDelimited {
-                return Err(Error::InvalidConfig(
-                    "geosite decode failed: invalid country code wire type".into(),
-                ));
+        match tag {
+            1 => {
+                let s = decode_utf8_field(wire_type, &mut entry)?;
+                code = Some(s.to_ascii_lowercase());
             }
-            let len = decode_varint(&mut entry).map_err(|x| {
-                Error::InvalidConfig(format!("geosite decode failed: {x}"))
-            })?;
-            let len = usize::try_from(len).map_err(|_| {
-                Error::InvalidConfig("geosite decode failed: entry too large".into())
-            })?;
-            if len > entry.len() {
-                return Err(Error::InvalidConfig(
-                    "geosite decode failed: truncated country code".into(),
-                ));
+            2 => {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(Error::InvalidConfig(
+                        "geosite decode failed: invalid domain wire type".into(),
+                    ));
+                }
+                let domain = decode_len_slice(&mut entry)?;
+                validate_domain(domain, &ctx)?;
             }
-            let s = std::str::from_utf8(&entry[..len]).map_err(|x| {
-                Error::InvalidConfig(format!("geosite decode failed: {x}"))
-            })?;
-            code = Some(s.to_ascii_lowercase());
-            entry = &entry[len..];
-        } else {
-            skip_field(wire_type, tag, &mut entry, ctx.clone()).map_err(|x| {
-                Error::InvalidConfig(format!("geosite decode failed: {x}"))
-            })?;
+            _ => {
+                skip_field(wire_type, tag, &mut entry, ctx.clone()).map_err(
+                    |x| Error::InvalidConfig(format!("geosite decode failed: {x}")),
+                )?;
+            }
         }
     }
     Ok(code)
@@ -202,25 +293,11 @@ impl GeoData {
                         "geosite decode failed: invalid entry wire type".into(),
                     ));
                 }
-                let len = decode_varint(&mut slice).map_err(|x| {
-                    Error::InvalidConfig(format!("geosite decode failed: {x}"))
-                })?;
-                let len = usize::try_from(len).map_err(|_| {
-                    Error::InvalidConfig(
-                        "geosite decode failed: entry too large".into(),
-                    )
-                })?;
-                if len > slice.len() {
-                    return Err(Error::InvalidConfig(
-                        "geosite decode failed: truncated entry".into(),
-                    ));
-                }
-                let start = raw.len() - slice.len();
-                let end = start + len;
-                let entry_bytes = &slice[..len];
-                slice = &slice[len..];
+                let entry_bytes = decode_len_slice(&mut slice)?;
+                let end = raw.len() - slice.len();
+                let start = end - entry_bytes.len();
 
-                let code = scan_country_code(entry_bytes)?.unwrap_or_default();
+                let code = scan_and_validate_entry(entry_bytes)?.unwrap_or_default();
                 let entry_idx = entries.len();
                 entries.push(start..end);
                 // Keep the first matching entry to match linear `.find()`.
@@ -325,6 +402,89 @@ mod tests {
         .encode_to_vec();
         let bad = GeoData::decode(&bad_regex)?;
         assert!(bad.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_decode_rejects_malformed_domain_bodies() -> anyhow::Result<()> {
+        use geodata_proto::domain::{Attribute, attribute::TypedValue};
+
+        // Valid domain with attributes (bool + int) must succeed.
+        let valid = GeoSiteList {
+            entry: vec![GeoSite {
+                country_code: "TEST".into(),
+                domain: vec![Domain {
+                    r#type: Type::Domain.into(),
+                    value: "ok.example".into(),
+                    attribute: vec![
+                        Attribute {
+                            key: "cn".into(),
+                            typed_value: Some(TypedValue::BoolValue(true)),
+                        },
+                        Attribute {
+                            key: "rank".into(),
+                            typed_value: Some(TypedValue::IntValue(42)),
+                        },
+                    ],
+                }],
+            }],
+        }
+        .encode_to_vec();
+        assert!(GeoData::decode(&valid).is_ok());
+
+        // Invalid UTF-8 in Domain.value must be rejected at decode time.
+        let bad_utf8_domain = [
+            0x0a, 0x0a, // GeoSiteList.entry len=10
+            0x0a, 0x02, b'c', b'n', // country_code = "cn"
+            0x12, 0x04, // GeoSite.domain len=4
+            0x12, 0x02, 0xff, 0xfe, // Domain.value = invalid UTF-8
+        ];
+        assert!(GeoData::decode(&bad_utf8_domain).is_err());
+
+        // Invalid UTF-8 in Attribute.key must be rejected at decode time.
+        let bad_utf8_attr = [
+            0x0a, 0x0c, // GeoSiteList.entry len=12
+            0x0a, 0x02, b'c', b'n', // country_code = "cn"
+            0x12, 0x06, // GeoSite.domain len=6
+            0x1a, 0x04, // Domain.attribute len=4
+            0x0a, 0x02, 0xff, 0xfe, // Attribute.key = invalid UTF-8
+        ];
+        assert!(GeoData::decode(&bad_utf8_attr).is_err());
+
+        // Wrong wire type for GeoSite.domain (varint instead of length-delimited).
+        let bad_domain_wt = [
+            0x0a, 0x06, // GeoSiteList.entry len=6
+            0x0a, 0x02, b'c', b'n', // country_code = "cn"
+            0x10, 0x01, // field 2 as varint
+        ];
+        assert!(GeoData::decode(&bad_domain_wt).is_err());
+
+        // Wrong wire type for Domain.type (length-delimited instead of varint).
+        let bad_type_wt = [
+            0x0a, 0x09, // GeoSiteList.entry len=9
+            0x0a, 0x02, b'c', b'n', // country_code = "cn"
+            0x12, 0x03, // GeoSite.domain len=3
+            0x0a, 0x01, b'a', // field 1 as length-delimited
+        ];
+        assert!(GeoData::decode(&bad_type_wt).is_err());
+
+        // Wrong wire type for Attribute.bool_value (length-delimited).
+        let bad_attr_wt = [
+            0x0a, 0x0b, // GeoSiteList.entry len=11
+            0x0a, 0x02, b'c', b'n', // country_code = "cn"
+            0x12, 0x05, // GeoSite.domain len=5
+            0x1a, 0x03, // Domain.attribute len=3
+            0x12, 0x01, b'x', // field 2 as length-delimited
+        ];
+        assert!(GeoData::decode(&bad_attr_wt).is_err());
+
+        // Truncated Domain sub-message must be rejected.
+        let truncated_domain = [
+            0x0a, 0x07, // GeoSiteList.entry len=7
+            0x0a, 0x02, b'c', b'n', // country_code = "cn"
+            0x12, 0x05, 0x08, // claims len=5 but only 1 byte follows
+        ];
+        assert!(GeoData::decode(&truncated_domain).is_err());
         Ok(())
     }
 }
