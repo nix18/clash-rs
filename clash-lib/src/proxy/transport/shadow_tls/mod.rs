@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use rand::{RngExt, distr::Distribution};
-use std::{io, ptr::copy_nonoverlapping, sync::Arc};
+use std::{io, ptr::copy_nonoverlapping};
 use stream::{HandshakeCodec, verified_stream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -15,7 +15,6 @@ use crate::{
     common::{
         errors::ProxyError,
         io::chunked::{ChunkedReads, ChunkedStream},
-        tls::GLOBAL_ROOT_STORE,
     },
     proxy::AnyStream,
 };
@@ -122,11 +121,7 @@ impl Transport for Client {
 }
 
 fn new_connector() -> TlsConnector {
-    let tls_config = rustls::ClientConfig::builder()
-        .with_root_certificates(GLOBAL_ROOT_STORE.clone())
-        .with_no_client_auth();
-
-    TlsConnector::from(Arc::new(tls_config))
+    TlsConnector::from(crate::common::tls::shared_default_client_config())
 }
 
 /// Take a slice of tls message[5..] and returns signed session id.
