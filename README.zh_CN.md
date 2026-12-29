@@ -26,6 +26,11 @@
   - **策略组默认 `lazy: true` 且首次使用前不主动全量测速**（[上游 PR #1999](https://github.com/oxi-proxy/clash-rs/pull/1999)）：将 `url-test` / `fallback` / `load-balance` / `smart` 策略组默认行为对齐 `proxy-providers` 与 Mihomo/Clash，消除冷启与热重载时对未使用策略组的全量测速风暴，并在首次 `touch()` 或闲置恢复时毫秒级即时唤醒测速。后续修复（`v0.14.1.3`）：下一轮测速间隔改为自本轮完成时刻起算，活跃的 lazy 定时器在「下一轮检查时刻」与「`touch` 过期时刻」中较早者唤醒，因此过期后再次 `touch` 会立即测速而无需等到原间隔结束。
   - **一次性 `url-test` 测速连接不入 `AnyTLS` 空闲会话池**（[上游 PR #2000](https://github.com/oxi-proxy/clash-rs/pull/2000)）：为 `ProxyHealth::run_url_test` 标记 `ephemeral`（并经 `ProxyConnector` 透传），使一次性测速连接结束后立即关闭，不再残留上百条 30 秒空闲 TLS 会话，也不抢占正常流量的温连接池。
 - **Fork 专属桌面端增强**：
+  - **全栈转发性能与内存优化（`v0.14.1.5`）**：
+    - `geosite.dat` 按需流式线缆索引、`SuccinctMatcherGroup` 改用零分配 `DomainSet` 及无 `Classical` 规则集时释放原始 GeoSite 字节（真实 GeoIP/GeoSite 配置下 Private 内存下降 **70%–84%**，峰值工作集下降 **46%–50%**）。
+    - `StringTrie::search`、`RuleProvider::search` 与 DNS `RuleSets` 零分配快速路径、`Session::country_codes` 复用避免重复 MMDB 查询，以及 `Router` 顶层连续 `DOMAIN` / `DOMAIN-SUFFIX` / `no-resolve` `IP-CIDR` 规则 O(1)/O(L) 批量索引（严格保持首条命中语义）。
+    - 非 splice 的 TLS/Reality 传输层增加 24 KiB 懒加载读前缓冲（`LazyReadAhead`，空载/小包零额外内存），合并 `rustls` 4 KiB 读系统调用；通过 `Weak` 缓存共享代理 `ClientConfig`，并在 Reality/ShadowTLS/URL 测速/`HttpClient`/DoT/DoH 间复用 `GLOBAL_PKI_VERIFIER` 与 Chrome 指纹配置。
+    - `StatisticsManager` 全局流量原子计数 64 字节缓存行对齐、`ProxyQualityStats` O(1) 序列号索引、HTTP `CONNECT` 空预读零拷贝直通（恢复 Linux `splice()` 并免除 `BiLock`）、扩容 H2/XHTTP（桌面 8 MiB/16 MiB，iOS/tvOS 1 MiB/2 MiB）与 WireGuard（256 KiB + CUBIC）流控窗口、gRPC 栈编码头与零拷贝接收、缓存 Shadowsocks `ServerConfig`/Trojan SHA-224/AnyTLS 默认 Padding、优化 Hysteria2 Salamander（预哈希 + 32 字节块 XOR + 线程本地复用缓冲）、UDP 温路径延迟分配、TUN/TProxy UDP 队列扩至 256、`clash-netstack` `LockFreeRingBuffer` 零清零直读 `ReadBuf`（消除混叠 UB），以及核心数据面 crate 定向 `opt-level = 3`。
   - **TUN TCP 缓冲区按需调优**：支持通过环境变量 `CLASH_RS_NETSTACK_TCP_BUFFER_BYTES`（`16 KiB`–`256 KiB`）限制桌面端每连接 `smoltcp` TCP 缓冲区内存占用。
   - **Windows 纯 IPv4 网卡 IPv6 绑定修复**：对无 IPv6 地址的网卡直接返回 `AddrNotAvailable` 而不再调用 `IPV6_UNICAST_IF`，避免 Winsock `WSAEINVAL (10022)` 误报 `bind socket to interface failed`，并让 Happy Eyeballs 正常回退 IPv4。
   - **SOCKS5 与 AnyTLS 挂起握手重载收口**：旧监听关闭时静默取消挂起的 `SOCKS5` 握手（不污染 `recent_failures`），并在 `AnyTLS` 入站读取请求头期间保持 `Weak<Dispatcher>`。
