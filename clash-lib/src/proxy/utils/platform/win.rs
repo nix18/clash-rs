@@ -14,14 +14,18 @@ pub(crate) fn must_bind_socket_on_interface(
     family: Domain,
 ) -> io::Result<()> {
     // Winsock rejects IPV6_UNICAST_IF with WSAEINVAL when the interface has no
-    // IPv6 address. Return a clear error instead of logging a misleading bind
-    // failure; Happy Eyeballs can then fall back to IPv4. Loopback is excluded
-    // because InterfaceInfo filters its addresses, yet IPv6 binding works.
+    // IPv6 address. Return AddrNotAvailable for v6-only sockets so Happy
+    // Eyeballs can fall back to IPv4, and bind IPv4 directly for dual-stack
+    // sockets. Loopback is excluded because InterfaceInfo filters its
+    // addresses.
     if family == Domain::IPV6 && iface.addr_v6.is_none() && iface.addr_v4.is_some() {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            format!("interface {} has no IPv6 address", iface.name),
-        ));
+        if socket.only_v6()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("interface {} has no IPv6 address", iface.name),
+            ));
+        }
+        return bind_family(socket, Domain::IPV4, iface.index);
     }
     bind_family(socket, family, iface.index)?;
     if family == Domain::IPV6
@@ -138,11 +142,19 @@ mod tests {
         });
 
         let v6_socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+        v6_socket.set_only_v6(true)?;
         let err =
             must_bind_socket_on_interface(&v6_socket, &ipv4_only, Domain::IPV6)
                 .expect_err("IPv6 bind on an IPv4-only interface must fail early");
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
         assert!(err.to_string().contains("has no IPv6 address"));
+
+        let dual_socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+        dual_socket.set_only_v6(false)?;
+        must_bind_socket_on_interface(&dual_socket, &ipv4_only, Domain::IPV6)?;
+        let bound = dual_socket.multicast_if_v4()?;
+        dual_socket.set_multicast_if_v4(&ipv4_only.index.into())?;
+        assert_eq!(bound, dual_socket.multicast_if_v4()?);
 
         let v4_socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
         must_bind_socket_on_interface(&v4_socket, &ipv4_only, Domain::IPV4)?;
