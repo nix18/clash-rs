@@ -75,7 +75,7 @@ static SHARED_DOH_NO_HOSTNAME_TLS: LazyLock<Arc<ClientConfig>> =
         )
     });
 
-/// Shared default TLS client config for HTTP, URL-test, and ShadowTLS.
+/// Shared default TLS client config for HTTP and URL-test.
 pub(crate) fn shared_default_client_config() -> Arc<ClientConfig> {
     if std::env::var_os("SSLKEYLOGFILE").is_some() {
         return default_client_config_with_alpn(
