@@ -500,9 +500,17 @@ impl RuleProvider for RuleProviderImpl {
     fn search_domain(&self, domain: &str) -> bool {
         match &self.rules().content {
             RuleContent::Domain(set) => set.has(domain),
-            RuleContent::Ipcidr(_) => false,
+            RuleContent::Ipcidr(trie) => domain
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .is_some_and(|ip| trie.find(ip).is_some()),
             RuleContent::Classical(fast) => {
                 if fast.matches_indexed_domain(domain) {
+                    return true;
+                }
+                if let Ok(ip) = domain.parse::<std::net::IpAddr>()
+                    && fast.ip_cidr.find(ip).is_some()
+                {
                     return true;
                 }
                 if fast.other_rules.is_empty() {
@@ -1410,6 +1418,55 @@ mod tests {
             };
             assert_eq!(provider.find_rule(&sess).as_deref(), Some(expected));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn search_domain_and_ip_match_session_semantics() -> anyhow::Result<()> {
+        let domain_provider = RuleProviderImpl::new(RuleProviderOptions {
+            inline_rules: Some(vec!["+.example.com".to_owned()]),
+            ..RuleProviderOptions::for_test("dom", RuleSetBehavior::Domain)
+        });
+        domain_provider.initialize().await?;
+        assert!(domain_provider.search_domain("a.example.com"));
+        assert!(!domain_provider.search_domain("other.org"));
+        assert!(!domain_provider.search_ip("1.2.3.4".parse()?));
+
+        let ip_provider = RuleProviderImpl::new(RuleProviderOptions {
+            inline_rules: Some(vec!["1.2.3.0/24".to_owned()]),
+            ..RuleProviderOptions::for_test("ip", RuleSetBehavior::Ipcidr)
+        });
+        ip_provider.initialize().await?;
+        assert!(ip_provider.search_ip("1.2.3.4".parse()?));
+        assert!(ip_provider.search_domain("1.2.3.4"));
+        assert!(!ip_provider.search_domain("5.6.7.8"));
+        assert!(!ip_provider.search_domain("example.com"));
+
+        let classical = RuleProviderImpl::new(RuleProviderOptions {
+            inline_rules: Some(vec![
+                "DOMAIN,exact.test".to_owned(),
+                "DOMAIN-SUFFIX,suf.test".to_owned(),
+                "DOMAIN-KEYWORD,kwmatch".to_owned(),
+                "IP-CIDR,1.2.3.0/24".to_owned(),
+                "DST-PORT,443".to_owned(),
+            ]),
+            ..RuleProviderOptions::for_test("cls", RuleSetBehavior::Classical)
+        });
+        classical.initialize().await?;
+        assert!(classical.search_domain("EXACT.TEST"));
+        assert!(classical.search_domain("sub.suf.test"));
+        assert!(classical.search_domain("my-kwmatch-host.org"));
+        assert!(classical.search_domain("1.2.3.4"));
+        assert!(!classical.search_domain("5.6.7.8"));
+        assert!(classical.search_ip("1.2.3.4".parse()?));
+        assert!(!classical.search_ip("5.6.7.8".parse()?));
+
+        let ip_sess = Session {
+            destination: crate::session::SocksAddr::Domain("1.2.3.4".to_owned(), 0),
+            ..Default::default()
+        };
+        assert!(ip_provider.search(&ip_sess));
+        assert!(classical.search(&ip_sess));
         Ok(())
     }
 }
