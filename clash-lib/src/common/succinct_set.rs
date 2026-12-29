@@ -18,9 +18,131 @@ pub struct DomainSet {
 }
 
 impl DomainSet {
-    #[cfg(test)]
+    /// Returns whether any rule in this set matches `key` without allocating
+    /// a matched rule string.
     pub fn has(&self, key: &str) -> bool {
-        self.find(key).is_some()
+        if self.labels.is_empty() {
+            return false;
+        }
+        let key = key.as_bytes();
+        let key_at = |i: usize| key[key.len() - 1 - i].to_ascii_lowercase();
+
+        let mut stack = [(0usize, 0usize); 32];
+        let mut sp = 1usize;
+        let mut overflow: Vec<(usize, usize)> = Vec::new();
+
+        while sp > 0 || !overflow.is_empty() {
+            let (node_id, matched) = if let Some(item) = overflow.pop() {
+                item
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+
+            if matched == key.len() {
+                if get_bit(&self.leaves, node_id as isize) {
+                    return true;
+                }
+                continue;
+            }
+
+            let first = match node_id {
+                0 => 0,
+                id => {
+                    select_ith_one(
+                        &self.label_bit_map,
+                        &self.ranks,
+                        &self.selects,
+                        id - 1,
+                    ) + 1
+                }
+            };
+            for bm_idx in first.. {
+                if get_bit(&self.label_bit_map, bm_idx as isize) {
+                    break;
+                }
+                let label = self.labels[bm_idx - node_id];
+                let next_matched = if label == COMPLEX_WILDCARD {
+                    return true;
+                } else if label == WILDCARD && key_at(matched) != DOMAIN_STEP {
+                    (matched..key.len())
+                        .find(|i| key_at(*i) == DOMAIN_STEP)
+                        .unwrap_or(key.len())
+                } else if label == key_at(matched) {
+                    matched + 1
+                } else {
+                    continue;
+                };
+                let next = (bm_idx - node_id + 1, next_matched);
+                if sp < stack.len() {
+                    stack[sp] = next;
+                    sp += 1;
+                } else {
+                    overflow.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// Build a succinct set directly from reversed, ASCII-lowercased domain
+    /// byte keys (matching `find`/`has` byte-order).
+    pub(crate) fn from_reversed_keys(mut keys: Vec<Vec<u8>>) -> Self {
+        keys.sort_unstable();
+        keys.dedup();
+
+        let mut rv = DomainSet::default();
+        if keys.is_empty() {
+            return rv;
+        }
+
+        let mut l_idx = 0;
+        let mut queue = vec![QElt {
+            s: 0,
+            e: keys.len(),
+            col: 0,
+        }];
+
+        let mut i = 0;
+        loop {
+            let elt = &mut queue[i];
+            if elt.col == keys[elt.s].len() {
+                elt.s += 1;
+                set_bit(&mut rv.leaves, i, true);
+            }
+
+            let mut j = elt.s;
+            let e = elt.e;
+            let col = elt.col;
+            while j < e {
+                let frm = j;
+                let byte_at_col = keys[frm][col];
+                while j < e && keys[j].get(col) == Some(&byte_at_col) {
+                    j += 1;
+                }
+
+                queue.push(QElt {
+                    s: frm,
+                    e: j,
+                    col: col + 1,
+                });
+                rv.labels.push(byte_at_col);
+                set_bit(&mut rv.label_bit_map, l_idx, false);
+                l_idx += 1;
+            }
+
+            set_bit(&mut rv.label_bit_map, l_idx, true);
+            l_idx += 1;
+
+            if i == queue.len() - 1 {
+                break;
+            }
+            i += 1;
+        }
+
+        rv.init();
+
+        rv
     }
 
     /// The rule that matches `key`.
@@ -260,69 +382,18 @@ struct QElt {
 /// e.g. the so called 'mrs' file in the MiHoMo project.
 impl<T> From<StringTrie<T>> for DomainSet {
     fn from(value: StringTrie<T>) -> Self {
-        let mut keys = vec![];
+        let mut keys = Vec::new();
         value.traverse(|key, _| {
-            keys.push(key.chars().rev().collect::<String>());
+            keys.push(
+                key.as_bytes()
+                    .iter()
+                    .rev()
+                    .map(u8::to_ascii_lowercase)
+                    .collect(),
+            );
             true
         });
-        keys.sort();
-
-        let mut rv = DomainSet::default();
-        if keys.is_empty() {
-            return rv;
-        }
-
-        let mut l_idx = 0;
-
-        let mut queue = vec![QElt {
-            s: 0,
-            e: keys.len(),
-            col: 0,
-        }];
-
-        let mut i = 0;
-        loop {
-            let elt = &mut queue[i];
-            if elt.col == keys[elt.s].len() {
-                elt.s += 1;
-                set_bit(&mut rv.leaves, i, true);
-            }
-
-            let mut j = elt.s;
-            let e = elt.e;
-            let col = elt.col;
-            while j < e {
-                let frm = j;
-                while j < e && keys[j].chars().nth(col) == keys[frm].chars().nth(col)
-                {
-                    j += 1;
-                }
-
-                queue.push(QElt {
-                    s: frm,
-                    e: j,
-                    col: col + 1,
-                });
-                // Safely handle potential None if keys[frm] is shorter than col
-                if let Some(char_at_col) = keys[frm].chars().nth(col) {
-                    rv.labels.push(char_at_col as u8);
-                    set_bit(&mut rv.label_bit_map, l_idx, false);
-                    l_idx += 1;
-                }
-            }
-
-            set_bit(&mut rv.label_bit_map, l_idx, true);
-            l_idx += 1;
-
-            if i == queue.len() - 1 {
-                break;
-            }
-            i += 1;
-        }
-
-        rv.init();
-
-        rv
+        Self::from_reversed_keys(keys)
     }
 }
 
@@ -514,6 +585,7 @@ mod tests {
                 let (host, _) = name(&labels[..5], 4);
                 let expected = rules.iter().any(|rule| rule_matches(rule, &host));
                 let found = set.find(&host);
+                assert_eq!(set.has(&host), expected, "has {rules:?} {host}");
                 assert_eq!(found.is_some(), expected, "{rules:?} {host}");
                 assert!(
                     found.iter().all(|rule| rule_matches(rule, &host)),

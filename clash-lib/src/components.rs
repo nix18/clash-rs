@@ -20,7 +20,10 @@ use crate::{
     common::auth,
     config,
     config::{
-        InternalConfig, internal::proxy::OutboundProxy, listener::InboundProviderDef,
+        InternalConfig,
+        def::RuleSetBehavior,
+        internal::{config::RuleProviderDef, proxy::OutboundProxy},
+        listener::InboundProviderDef,
     },
     proxy,
     runner::Runner,
@@ -432,8 +435,15 @@ pub(crate) async fn create_components(
     }
 
     debug!("initializing router");
-    // Rule providers compile GeoSite groups whenever they refresh.
-    let keep_sites = !config.rule_providers.is_empty();
+    // Only classical rule providers can compile GeoSite rules on refresh.
+    let keep_sites = config.rule_providers.values().any(|provider| {
+        let behavior = match provider {
+            RuleProviderDef::Http(p) => p.behavior,
+            RuleProviderDef::File(p) => p.behavior,
+            RuleProviderDef::Inline(p) => p.behavior,
+        };
+        behavior == RuleSetBehavior::Classical
+    });
     let router = Router::new(
         config.rules,
         config.rule_providers,
