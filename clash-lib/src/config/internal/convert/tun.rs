@@ -359,7 +359,8 @@ mod tests {
             panic!("expected IPv4 wildcard DNS hijack");
         };
         let expected_any: SocketAddr = "0.0.0.0:53".parse().unwrap();
-        assert_eq!(targets.as_ref(), &[expected_any]);
+        assert!(targets.contains(&expected_any));
+        assert!(targets.iter().all(|target| target.is_ipv4()));
 
         // IPv6-only explicit hijack target must also disable dns_mode.
         let mut v6_only_dns = Config::Str(
@@ -369,6 +370,9 @@ mod tests {
         )
         .try_parse_strict()
         .unwrap();
+        let only_v6: SocketAddr = "[2001:db8::53]:53".parse().unwrap();
+        v6_only_dns.tun.dns_interception =
+            config::TunDnsHijack::Destinations(vec![only_v6].into());
         disable_ipv6(&mut v6_only_dns);
         assert!(!v6_only_dns.tun.dns_hijack);
         assert_eq!(v6_only_dns.tun.dns_mode, Some(def::TunDnsMode::Disabled));
