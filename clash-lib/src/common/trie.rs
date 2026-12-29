@@ -86,13 +86,35 @@ impl<T> StringTrie<T> {
     }
 
     pub fn search(&self, domain: &str) -> Option<&Node<T>> {
-        let (parts, valid) = valid_and_split_domain(domain);
-        if !valid {
+        if domain.is_empty() || domain.ends_with('.') {
             return None;
         }
+        let mut stack = [""; 64];
+        let mut count = 0usize;
+        let mut overflow: Option<Vec<&str>> = None;
 
-        let parts = parts.unwrap();
-        if parts[0].is_empty() {
+        for (idx, part) in domain.split(DOMAIN_STEP).enumerate() {
+            if idx > 0 && part.is_empty() {
+                return None;
+            }
+            if let Some(ref mut vec) = overflow {
+                vec.push(part);
+            } else if count < stack.len() {
+                stack[count] = part;
+                count += 1;
+            } else {
+                let mut vec = Vec::with_capacity(stack.len() + 8);
+                vec.extend_from_slice(&stack);
+                vec.push(part);
+                overflow = Some(vec);
+            }
+        }
+
+        let parts: &[&str] = match overflow {
+            Some(ref vec) => vec.as_slice(),
+            None => &stack[..count],
+        };
+        if parts.is_empty() || parts[0].is_empty() {
             return None;
         }
 
@@ -167,20 +189,20 @@ impl<T> StringTrie<T> {
         node.data = Some(data);
     }
 
-    fn search_inner<'a>(node: &'a Node<T>, parts: Vec<&str>) -> Option<&'a Node<T>> {
-        if parts.is_empty() {
+    fn search_inner<'a>(node: &'a Node<T>, parts: &[&str]) -> Option<&'a Node<T>> {
+        let Some((&last, rest)) = parts.split_last() else {
             return Some(node);
-        }
+        };
 
-        if let Some(c) = node.get_child(parts.last().unwrap().to_owned())
-            && let Some(n) = Self::search_inner(c, parts[0..parts.len() - 1].into())
+        if let Some(c) = node.get_child(last)
+            && let Some(n) = Self::search_inner(c, rest)
             && n.data.is_some()
         {
             return Some(n);
         }
 
         if let Some(c) = node.get_child(WILDCARD)
-            && let Some(n) = Self::search_inner(c, parts[0..parts.len() - 1].into())
+            && let Some(n) = Self::search_inner(c, rest)
             && n.data.is_some()
         {
             return Some(n);

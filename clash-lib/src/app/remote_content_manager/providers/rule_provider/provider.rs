@@ -78,6 +78,58 @@ impl FastClassicalRules {
         }
     }
 
+    /// Whether any rule in this classical set matches `sess`, without
+    /// formatting a rule string.
+    pub fn matches(&self, sess: &Session) -> bool {
+        if let Some(domain) = sess.destination.domain()
+            && self.matches_indexed_domain(domain)
+        {
+            return true;
+        }
+
+        if let Some(ip) = sess.resolved_ip.or(sess.destination.ip())
+            && self.ip_cidr.find(ip).is_some()
+        {
+            return true;
+        }
+
+        if let Some(asn) = sess.asn_number
+            && self.asns.contains(&asn)
+        {
+            return true;
+        }
+
+        self.other_rules.iter().any(|rule| rule.apply(sess))
+    }
+
+    fn matches_indexed_domain(&self, domain: &str) -> bool {
+        if !self.exact_domains.is_empty() {
+            let mut stack = [0u8; 256];
+            if domain.len() <= stack.len() {
+                for (dst, &src) in stack.iter_mut().zip(domain.as_bytes()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if let Ok(lower) = std::str::from_utf8(&stack[..domain.len()])
+                    && self.exact_domains.contains(lower)
+                {
+                    return true;
+                }
+            } else if self.exact_domains.contains(&domain.to_ascii_lowercase()) {
+                return true;
+            }
+        }
+        if self.domain_suffix_trie.search(domain).is_some() {
+            return true;
+        }
+        if let Some(ref ac) = self.domain_keywords_ac
+            && (ac.is_match(domain)
+                || unicode_domain(domain).is_some_and(|u| ac.is_match(u.as_str())))
+        {
+            return true;
+        }
+        false
+    }
+
     /// The rule that matches `sess`, written as in `raw_rules`.
     pub fn find_rule(&self, sess: &Session) -> Option<String> {
         if let Some(domain) = sess.destination.domain() {
@@ -139,6 +191,24 @@ pub trait RuleProvider: Provider {
     fn find_rule(&self, sess: &Session) -> Option<String>;
     fn search(&self, sess: &Session) -> bool {
         self.find_rule(sess).is_some()
+    }
+    /// Lightweight domain membership check used by DNS rule-set filters
+    /// without constructing a full `Session`.
+    fn search_domain(&self, domain: &str) -> bool {
+        let sess = Session {
+            destination: crate::session::SocksAddr::Domain(domain.to_owned(), 0),
+            ..Default::default()
+        };
+        self.search(&sess)
+    }
+    /// Lightweight IP membership check used by DNS rule-set filters without
+    /// constructing a full `Session`.
+    fn search_ip(&self, ip: std::net::IpAddr) -> bool {
+        let sess = Session {
+            destination: crate::session::SocksAddr::Ip((ip, 0).into()),
+            ..Default::default()
+        };
+        self.search(&sess)
     }
     fn behavior(&self) -> RuleSetBehavior;
     fn should_find_process(&self) -> bool {
@@ -408,6 +478,67 @@ impl RuleProvider for RuleProviderImpl {
                 .and_then(|ip| trie.find(ip))
                 .map(|net| net.to_string()),
             RuleContent::Classical(fast) => fast.find_rule(sess),
+        }
+    }
+
+    fn search(&self, sess: &Session) -> bool {
+        match &self.rules().content {
+            RuleContent::Domain(set) => match &sess.destination {
+                crate::session::SocksAddr::Domain(domain, _) => {
+                    set.find(domain).is_some()
+                }
+                crate::session::SocksAddr::Ip(addr) => {
+                    set.find(&addr.ip().to_string()).is_some()
+                }
+            },
+            RuleContent::Ipcidr(trie) => sess
+                .resolved_ip
+                .or(sess.destination.ip())
+                .is_some_and(|ip| trie.find(ip).is_some()),
+            RuleContent::Classical(fast) => fast.matches(sess),
+        }
+    }
+
+    fn search_domain(&self, domain: &str) -> bool {
+        match &self.rules().content {
+            RuleContent::Domain(set) => set.find(domain).is_some(),
+            RuleContent::Ipcidr(_) => false,
+            RuleContent::Classical(fast) => {
+                if fast.matches_indexed_domain(domain) {
+                    return true;
+                }
+                if fast.other_rules.is_empty() {
+                    return false;
+                }
+                let sess = Session {
+                    destination: crate::session::SocksAddr::Domain(
+                        domain.to_owned(),
+                        0,
+                    ),
+                    ..Default::default()
+                };
+                fast.other_rules.iter().any(|rule| rule.apply(&sess))
+            }
+        }
+    }
+
+    fn search_ip(&self, ip: std::net::IpAddr) -> bool {
+        match &self.rules().content {
+            RuleContent::Domain(set) => set.find(&ip.to_string()).is_some(),
+            RuleContent::Ipcidr(trie) => trie.find(ip).is_some(),
+            RuleContent::Classical(fast) => {
+                if fast.ip_cidr.find(ip).is_some() {
+                    return true;
+                }
+                if fast.other_rules.is_empty() {
+                    return false;
+                }
+                let sess = Session {
+                    destination: crate::session::SocksAddr::Ip((ip, 0).into()),
+                    ..Default::default()
+                };
+                fast.other_rules.iter().any(|rule| rule.apply(&sess))
+            }
         }
     }
 
