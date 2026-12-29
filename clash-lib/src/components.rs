@@ -239,11 +239,10 @@ pub(crate) fn tun_outbound_interface(
 pub(crate) async fn create_components(
     cwd: PathBuf,
     cache_name: &str,
-    config: InternalConfig,
+    mut config: InternalConfig,
     active: Option<&RuntimeComponents>,
 ) -> Result<RuntimeComponents> {
     let events = EventPublisher::default();
-    let config_facts = Arc::new(config::internal::facts::ConfigFacts::from(&config));
     let (selection, default_interface) = if config.tun.enable {
         let selection = tun_interface_selection(&config)?;
         let interface = resolve_interface_selection(&selection)?;
@@ -260,6 +259,19 @@ pub(crate) async fn create_components(
         });
         (InterfaceSelection::Disabled, interface)
     };
+    if config.tun.enable
+        && config.tun.gateway_v6.is_some()
+        && let Some(iface) = default_interface.as_ref()
+        && iface.addr_v6.is_none()
+    {
+        info!(
+            "disabling TUN IPv6 because outbound interface {} has no IPv6 \
+             address",
+            iface.name
+        );
+        config::internal::disable_tun_ipv6(&mut config);
+    }
+    let config_facts = Arc::new(config::internal::facts::ConfigFacts::from(&config));
     #[cfg(not(feature = "tun"))]
     let _ = selection;
     let default_interface: SharedOutboundInterface =

@@ -115,6 +115,37 @@ pub fn convert(
     }
 }
 
+/// Drops IPv6 capture from a TUN configuration when its outbound interface
+/// has no usable IPv6 address. Otherwise the TUN accepts IPv6 TCP handshakes
+/// locally and only fails on outbound dial, so clients see a closed connection
+/// instead of falling back to IPv4.
+pub(crate) fn disable_ipv6(config: &mut config::Config) {
+    config.tun.gateway_v6 = None;
+    config
+        .tun
+        .routes
+        .retain(|route| matches!(route, IpNet::V4(_)));
+    #[cfg(windows)]
+    config.tun.strict_route_ipv6_exclusions.clear();
+    if let config::TunDnsHijack::Destinations(targets) =
+        &config.tun.dns_interception
+    {
+        let targets: Vec<SocketAddr> = targets
+            .iter()
+            .copied()
+            .filter(|target| target.is_ipv4())
+            .collect();
+        config.tun.dns_interception = if targets.is_empty() {
+            config::TunDnsHijack::Disabled
+        } else {
+            config::TunDnsHijack::Destinations(targets.into())
+        };
+    }
+    config.tun.dns_hijack = config.tun.dns_interception.is_enabled();
+    config.dns.tun_dns.retain(|ip| ip.is_ipv4());
+    config.dns.tun_reserved_ips.retain(|ip| ip.is_ipv4());
+}
+
 fn dns_targets(
     entries: &[String],
     gateway: ipnet::Ipv4Net,
@@ -241,6 +272,71 @@ mod tests {
             .try_parse_strict()
             .unwrap()
             .tun
+    }
+
+    #[test]
+    fn disabling_tun_ipv6_keeps_ipv4_routes_and_dns() {
+        let mut config = Config::Str(
+            "ipv6: true\ndns: {enable: true, nameserver: [127.0.0.1]}\ntun: \
+             {enable: true, stack: mixed, route-exclude-address: \
+             ['192.168.0.0/16', 'fc00::/7', '2001:db8::/32']}"
+                .into(),
+        )
+        .try_parse_strict()
+        .unwrap();
+        assert!(config.tun.gateway_v6.is_some());
+        assert!(
+            config
+                .tun
+                .routes
+                .iter()
+                .any(|route| matches!(route, IpNet::V6(_)))
+        );
+        assert!(config.dns.tun_dns.iter().any(|ip| ip.is_ipv6()));
+        let config::TunDnsHijack::Destinations(targets) =
+            &config.tun.dns_interception
+        else {
+            panic!("expected TUN DNS destinations");
+        };
+        assert!(
+            targets
+                .iter()
+                .any(|target| target == &"[fdfe:dcba:9876::2]:53".parse().unwrap())
+        );
+
+        disable_ipv6(&mut config);
+
+        assert!(config.tun.gateway_v6.is_none());
+        assert!(
+            config
+                .tun
+                .routes
+                .iter()
+                .all(|route| matches!(route, IpNet::V4(_)))
+        );
+        assert!(
+            config
+                .tun
+                .routes
+                .iter()
+                .any(|route| matches!(route, IpNet::V4(_)))
+        );
+        assert!(config.dns.tun_dns.iter().all(|ip| ip.is_ipv4()));
+        assert!(config.dns.tun_reserved_ips.iter().all(|ip| ip.is_ipv4()));
+        let config::TunDnsHijack::Destinations(targets) =
+            &config.tun.dns_interception
+        else {
+            panic!("expected TUN DNS destinations");
+        };
+        assert!(targets.iter().all(|target| target.is_ipv4()));
+        assert!(
+            targets
+                .iter()
+                .any(|target| target == &"198.18.0.2:53".parse().unwrap())
+        );
+        assert!(config.tun.dns_hijack);
+        #[cfg(windows)]
+        assert!(config.tun.strict_route_ipv6_exclusions.is_empty());
     }
 
     #[test]

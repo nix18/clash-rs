@@ -24,6 +24,8 @@ mod proxy_group;
 mod rule_provider;
 mod tun;
 
+pub(crate) use tun::disable_ipv6 as disable_tun_ipv6;
+
 use super::{
     config::{self, Profile},
     proxy::{OutboundGroupProtocol, map_serde_error},
