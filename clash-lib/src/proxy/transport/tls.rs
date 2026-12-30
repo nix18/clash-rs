@@ -128,6 +128,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for LazyReadAhead<S> {
     ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 impl<S: crate::proxy::ProxyStream> crate::proxy::ProxyStream for LazyReadAhead<S> {}
@@ -372,6 +384,89 @@ mod tests {
             total_reads <= 18,
             "expected coalesced reads, got {total_reads}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lazy_read_ahead_forwards_vectored_writes() -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        #[derive(Default)]
+        struct VectoredSink {
+            vectored: bool,
+            written: Vec<u8>,
+            vectored_calls: usize,
+            single_calls: usize,
+        }
+
+        impl AsyncRead for VectoredSink {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for VectoredSink {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.single_calls += 1;
+                self.written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[io::IoSlice<'_>],
+            ) -> Poll<io::Result<usize>> {
+                self.vectored_calls += 1;
+                let mut total = 0;
+                for slice in bufs {
+                    self.written.extend_from_slice(slice);
+                    total += slice.len();
+                }
+                Poll::Ready(Ok(total))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                self.vectored
+            }
+        }
+
+        let mut wrapped = LazyReadAhead::new(VectoredSink {
+            vectored: true,
+            ..Default::default()
+        });
+        assert!(wrapped.is_write_vectored());
+        let slices = [io::IoSlice::new(b"hello "), io::IoSlice::new(b"world")];
+        let n = wrapped.write_vectored(&slices).await?;
+        assert_eq!(n, 11);
+        assert_eq!(wrapped.inner.vectored_calls, 1);
+        assert_eq!(wrapped.inner.single_calls, 0);
+        assert_eq!(wrapped.inner.written, b"hello world");
+
+        let non_vectored = LazyReadAhead::new(VectoredSink::default());
+        assert!(!non_vectored.is_write_vectored());
         Ok(())
     }
 
