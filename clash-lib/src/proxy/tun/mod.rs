@@ -8,13 +8,23 @@ mod options;
 pub(crate) use oxi_tun::validate_device_id;
 pub mod runner;
 pub(crate) use runner::{TunReload, TunRunner};
-mod stream;
 
 #[cfg(test)]
 mod tests {
     use std::thread;
 
     use crate::{Config, Options, shutdown, start_scaffold};
+
+    #[test]
+    fn device_validation_keeps_config_error_context() {
+        let config =
+            Config::Str("tun: {enable: true, device: 'fd://invalid'}".into());
+        assert!(matches!(config.try_parse_strict(),
+            Err(crate::Error::Tun(oxi_tun::Error::InvalidDeviceId {
+                id, problem: oxi_tun::DeviceIdProblem::Fd(_)
+            })) if id == "fd://invalid"
+        ));
+    }
 
     fn wait_port_open(port: u16) {
         let mut count = 0;
