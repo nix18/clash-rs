@@ -79,10 +79,8 @@ pub struct Bbr3Quinn011Config {
 impl Bbr3Quinn011Config {
     pub fn standard() -> Self {
         Self {
-            initial_window: 14720.clamp(
-                2 * BASE_DATAGRAM_SIZE,
-                10 * BASE_DATAGRAM_SIZE,
-            ),
+            initial_window: 14720
+                .clamp(2 * BASE_DATAGRAM_SIZE, 10 * BASE_DATAGRAM_SIZE),
             default_cwnd_gain: DEFAULT_CWND_GAIN,
             probe_bw_up_cwnd_gain: PROBE_BW_UP_CWND_GAIN,
             probe_bw_up_pacing_gain: PROBE_BW_UP_PACING_GAIN,
@@ -317,8 +315,8 @@ pub struct Bbr3Quinn011 {
 
 impl Bbr3Quinn011 {
     pub fn new(config: Arc<Bbr3Quinn011Config>, current_mtu: u16) -> Self {
-        let smss = (current_mtu.max(MIN_MAX_DATAGRAM_SIZE) as u64)
-            .min(MAX_DATAGRAM_SIZE);
+        let smss =
+            (current_mtu.max(MIN_MAX_DATAGRAM_SIZE) as u64).min(MAX_DATAGRAM_SIZE);
         let min_pipe_cwnd = 4 * smss;
         let initial_cwnd = config.initial_window.max(min_pipe_cwnd);
         Self {
@@ -575,9 +573,8 @@ impl Bbr3Quinn011 {
         self.prev_probe_too_high = true;
         self.prev_probe_precautionary = false;
         if !is_app_limited {
-            self.inflight_longterm = tx_in_flight.max(
-                (self.target_inflight() as f64 * self.effective_beta()) as u64,
-            );
+            self.inflight_longterm = tx_in_flight
+                .max((self.target_inflight() as f64 * self.effective_beta()) as u64);
         }
         if self.state == BbrState::ProbeBw(ProbeBwSubstate::Up) {
             self.start_probe_bw_down(now);
@@ -605,7 +602,12 @@ impl Bbr3Quinn011 {
         }
     }
 
-    fn update_model_and_state(&mut self, rs: RateSample, newly_acked: u64, now: Instant) {
+    fn update_model_and_state(
+        &mut self,
+        rs: RateSample,
+        newly_acked: u64,
+        now: Instant,
+    ) {
         // 1. Latest delivery signals & loss round boundary
         self.loss_round_start = false;
         self.bw_latest = self.bw_latest.max(rs.delivery_rate);
@@ -647,11 +649,10 @@ impl Bbr3Quinn011 {
                         self.inflight_shortterm = self.cwnd;
                     }
                     let beta = self.effective_beta();
-                    self.bw_shortterm =
-                        self.bw_latest.max(beta * self.bw_shortterm);
-                    self.inflight_shortterm = self.inflight_latest.max(
-                        (beta * self.inflight_shortterm as f64) as u64,
-                    );
+                    self.bw_shortterm = self.bw_latest.max(beta * self.bw_shortterm);
+                    self.inflight_shortterm = self
+                        .inflight_latest
+                        .max((beta * self.inflight_shortterm as f64) as u64);
                 }
                 _ => {}
             }
@@ -720,7 +721,8 @@ impl Bbr3Quinn011 {
 
         // 6. Drain -> ProbeBW
         if self.state == BbrState::Drain
-            && (self.inflight <= self.bdp_multiple(self.bw, 1.0).max(self.min_pipe_cwnd)
+            && (self.inflight
+                <= self.bdp_multiple(self.bw, 1.0).max(self.min_pipe_cwnd)
                 || self.round_count > self.drain_start_round + 3)
         {
             self.cwnd_gain = self.config.default_cwnd_gain;
@@ -778,14 +780,12 @@ impl Bbr3Quinn011 {
                 if self.bw_probe_up_acked >= self.probe_up_acked_per_inc
                     && self.probe_up_acked_per_inc > 0
                 {
-                    let delta =
-                        self.bw_probe_up_acked / self.probe_up_acked_per_inc;
+                    let delta = self.bw_probe_up_acked / self.probe_up_acked_per_inc;
                     self.bw_probe_up_acked = self
                         .bw_probe_up_acked
                         .saturating_sub(delta * self.probe_up_acked_per_inc);
-                    self.inflight_longterm = self
-                        .inflight_longterm
-                        .saturating_add(delta * self.smss);
+                    self.inflight_longterm =
+                        self.inflight_longterm.saturating_add(delta * self.smss);
                 }
                 if self.round_start {
                     self.raise_inflight_longterm_slope();
@@ -932,8 +932,10 @@ impl Bbr3Quinn011 {
         self.max_inflight = inflight_cap.max(self.min_pipe_cwnd);
 
         if self.full_bw_reached {
-            self.cwnd = (self.cwnd.saturating_add(newly_acked)).min(self.max_inflight);
-        } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd {
+            self.cwnd =
+                (self.cwnd.saturating_add(newly_acked)).min(self.max_inflight);
+        } else if self.cwnd < self.max_inflight || self.delivered < self.initial_cwnd
+        {
             self.cwnd = self.cwnd.saturating_add(newly_acked);
         }
         self.cwnd = self.cwnd.max(self.min_pipe_cwnd);
@@ -952,6 +954,7 @@ impl Bbr3Quinn011 {
         cap = cap.min(self.inflight_shortterm).max(self.min_pipe_cwnd);
         self.cwnd = self.cwnd.min(cap);
     }
+
     fn record_ack(
         &mut self,
         now: Instant,
@@ -993,7 +996,9 @@ impl Bbr3Quinn011 {
                 interval: Duration::ZERO,
                 delivered: 0,
                 prior_delivered: p.delivered,
-                send_elapsed: p.send_time.saturating_duration_since(p.first_send_time),
+                send_elapsed: p
+                    .send_time
+                    .saturating_duration_since(p.first_send_time),
                 ack_elapsed: now.saturating_duration_since(p.delivered_time),
                 rtt: if sample_rtt.is_zero() {
                     fallback_min_rtt
@@ -1155,8 +1160,8 @@ impl Controller for Bbr3Quinn011 {
     }
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
-        self.smss = (new_mtu.max(MIN_MAX_DATAGRAM_SIZE) as u64)
-            .min(MAX_DATAGRAM_SIZE);
+        self.smss =
+            (new_mtu.max(MIN_MAX_DATAGRAM_SIZE) as u64).min(MAX_DATAGRAM_SIZE);
         self.min_pipe_cwnd = 4 * self.smss;
         self.cwnd = self.cwnd.max(self.min_pipe_cwnd);
     }
@@ -1178,9 +1183,9 @@ impl Controller for Bbr3Quinn011 {
                     ((self.bdp as f64) * self.pacing_gain).round() as u64;
                 self.cwnd.min(drain_cap.max(self.min_pipe_cwnd))
             }
-            BbrState::ProbeBw(
-                ProbeBwSubstate::Cruise | ProbeBwSubstate::Refill,
-            ) if self.bdp > 0 => {
+            BbrState::ProbeBw(ProbeBwSubstate::Cruise | ProbeBwSubstate::Refill)
+                if self.bdp > 0 =>
+            {
                 let cruise_cap = self
                     .bdp
                     .saturating_add(self.extra_acked)
@@ -1225,7 +1230,8 @@ mod tests {
         assert!((ctrl.effective_loss_thresh() - LOSS_THRESH).abs() < 1e-6);
         assert!((ctrl.effective_beta() - BETA).abs() < 1e-6);
 
-        // Low-queue sample (100ms base, 105ms latest <= 115ms) -> relaxes to AutoRTT12
+        // Low-queue sample (100ms base, 105ms latest <= 115ms) -> relaxes to
+        // AutoRTT12
         ctrl.min_rtt = Duration::from_millis(100);
         ctrl.last_latest_rtt = Duration::from_millis(105);
         assert!(
@@ -1238,13 +1244,18 @@ mod tests {
             AUTO_RTT_RELAXED_STARTUP_LOSS_CNT
         );
 
-        // Standing queue sample (120ms > 115ms) -> snaps back to strict 2% / 0.70
+        // Standing queue sample (120ms > 115ms) -> snaps back to strict 2% /
+        // 0.70
         ctrl.last_latest_rtt = Duration::from_millis(120);
         assert!((ctrl.effective_loss_thresh() - LOSS_THRESH).abs() < 1e-6);
         assert!((ctrl.effective_beta() - BETA).abs() < 1e-6);
-        assert_eq!(ctrl.effective_startup_full_loss_cnt(), STARTUP_FULL_LOSS_CNT);
+        assert_eq!(
+            ctrl.effective_startup_full_loss_cnt(),
+            STARTUP_FULL_LOSS_CNT
+        );
 
-        // High-RTT absolute inflation cap (200ms base: min(30ms, 15ms) = 15ms cap!)
+        // High-RTT absolute inflation cap (200ms base: min(30ms, 15ms) = 15ms
+        // cap!)
         ctrl.min_rtt = Duration::from_millis(200);
         ctrl.last_latest_rtt = Duration::from_millis(214);
         assert!(
@@ -1257,7 +1268,7 @@ mod tests {
 
     #[test]
     fn bbr3_quinn011_grows_cwnd_on_acks_and_respects_min_pipe_on_persistent_congestion()
-    {
+     {
         let mut ctrl =
             Bbr3Quinn011::new(Arc::new(Bbr3Quinn011Config::standard()), 1200);
         let base = Instant::now();
@@ -1312,7 +1323,8 @@ mod tests {
             "stale prior_cwnd must not undo persistent congestion collapse"
         );
 
-        // Regression check (5b): querying a timestamp older than tracked window returns None.
+        // Regression check (5b): querying a timestamp older than tracked window
+        // returns None.
         assert!(ctrl.find_tracked_packet(base).is_none());
     }
 }

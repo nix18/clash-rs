@@ -25,8 +25,9 @@ pub enum QuicCongestionProfile {
     /// `latest_rtt <= min_rtt + min(0.15 * min_rtt, 15ms)` (no standing queue),
     /// snapping back to strict `2% / 0.70` under congestion.
     Bbr3Adaptive,
-    /// Low-jitter interactive BBRv3 (`cwnd_gain=1.5/1.75`, `up_pacing_gain=1.15`,
-    /// `headroom=0.25`, `loss_thresh=1.5%`, `beta=0.65`) for gaming / VoIP / SSH.
+    /// Low-jitter interactive BBRv3 (`cwnd_gain=1.5/1.75`,
+    /// `up_pacing_gain=1.15`, `headroom=0.25`, `loss_thresh=1.5%`, `beta=0.65`)
+    /// for gaming / VoIP / SSH.
     Bbr3LowLatency,
     /// High-hop / ECMP multi-path reordering BBRv3: AutoRTT12 paired with
     /// transport `packet_threshold=256`, `time_threshold=1.25`.
@@ -39,7 +40,8 @@ pub enum QuicCongestionProfile {
     NewReno,
     /// PCC Vivace (loss utility; TUIC only, falls back to BBRv3 on Hysteria2).
     VivaceLoss,
-    /// PCC Vivace (latency utility; TUIC only, falls back to BBRv3 on Hysteria2).
+    /// PCC Vivace (latency utility; TUIC only, falls back to BBRv3 on
+    /// Hysteria2).
     VivaceLatency,
 }
 
@@ -145,8 +147,8 @@ impl QuicCongestionProfile {
         }
     }
 
-    /// Parses a profile name, logging a warning and falling back to [`Self::Bbr3`]
-    /// if unknown.
+    /// Parses a profile name, logging a warning and falling back to
+    /// [`Self::Bbr3`] if unknown.
     pub fn from_str_lossy(s: &str) -> Self {
         Self::parse_strict(s).unwrap_or_else(|| {
             tracing::warn!(
@@ -181,7 +183,8 @@ impl QuicCongestionProfile {
         }
     }
 
-    /// Transport-layer RFC 9002 reordering/loss detection overrides for this profile.
+    /// Transport-layer RFC 9002 reordering/loss detection overrides for this
+    /// profile.
     pub fn transport_loss_tuning(self) -> TransportLossTuning {
         match self {
             Self::Bbr3Adaptive => TransportLossTuning {
@@ -204,9 +207,8 @@ impl QuicCongestionProfile {
     #[cfg(feature = "tuic")]
     pub fn build_wind_controller_factory(
         self,
-    ) -> Option<
-        Arc<dyn wind_quinn_proto::congestion::ControllerFactory + Send + Sync>,
-    > {
+    ) -> Option<Arc<dyn wind_quinn_proto::congestion::ControllerFactory + Send + Sync>>
+    {
         use wind_quinn_proto::congestion::{Bbr3Config, RttGatedLossConfig};
 
         match self {
@@ -266,9 +268,7 @@ impl QuicCongestionProfile {
             Self::Bbr1 => {
                 Box::new(Bbr::new(Arc::new(BbrConfig::default()), current_mtu))
             }
-            Self::Cubic => {
-                Arc::new(CubicConfig::default()).build(now, current_mtu)
-            }
+            Self::Cubic => Arc::new(CubicConfig::default()).build(now, current_mtu),
             Self::NewReno => {
                 Arc::new(NewRenoConfig::default()).build(now, current_mtu)
             }
@@ -292,7 +292,10 @@ mod tests {
 
     #[test]
     fn profile_parsing_and_transport_tuning() {
-        assert_eq!(QuicCongestionProfile::default(), QuicCongestionProfile::Bbr3);
+        assert_eq!(
+            QuicCongestionProfile::default(),
+            QuicCongestionProfile::Bbr3
+        );
         assert_eq!(
             QuicCongestionProfile::parse_strict("bbr"),
             Some(QuicCongestionProfile::Bbr3)
@@ -358,10 +361,18 @@ mod tests {
 
         assert!(QuicCongestionProfile::is_generic_default_spec(None));
         assert!(QuicCongestionProfile::is_generic_default_spec(Some("bbr")));
-        assert!(QuicCongestionProfile::is_generic_default_spec(Some(" BBR ")));
-        assert!(!QuicCongestionProfile::is_generic_default_spec(Some("bbr3")));
-        assert!(!QuicCongestionProfile::is_generic_default_spec(Some("cubic")));
-        assert!(!QuicCongestionProfile::is_generic_default_spec(Some("bbr1")));
+        assert!(QuicCongestionProfile::is_generic_default_spec(Some(
+            " BBR "
+        )));
+        assert!(!QuicCongestionProfile::is_generic_default_spec(Some(
+            "bbr3"
+        )));
+        assert!(!QuicCongestionProfile::is_generic_default_spec(Some(
+            "cubic"
+        )));
+        assert!(!QuicCongestionProfile::is_generic_default_spec(Some(
+            "bbr1"
+        )));
     }
 
     #[cfg(feature = "tuic")]
@@ -380,9 +391,8 @@ mod tests {
         };
 
         crate::setup_default_crypto_provider();
-        let cert =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-                .unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .unwrap();
         let cert_der = cert.cert.der().clone();
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             cert.signing_key.serialize_der().into(),
@@ -414,10 +424,8 @@ mod tests {
             let srv_cfg = ServerConfig::with_crypto(Arc::new(
                 QuicServerConfig::try_from(server_tls.clone()).unwrap(),
             ));
-            let cli_addr =
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10001);
-            let srv_addr =
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10002);
+            let cli_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10001);
+            let srv_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10002);
             let mut cli_ep =
                 Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
             let srv_ep = Endpoint::new(
@@ -426,9 +434,8 @@ mod tests {
                 true,
             );
             let now = Instant::now();
-            let (ch, cli_conn) = cli_ep
-                .connect(now, cli_cfg, srv_addr, "localhost")
-                .unwrap();
+            let (ch, cli_conn) =
+                cli_ep.connect(now, cli_cfg, srv_addr, "localhost").unwrap();
             (cli_ep, ch, cli_conn, cli_addr, srv_ep, srv_addr, now)
         };
 
@@ -507,8 +514,8 @@ mod tests {
                 }
                 while let Some(pkt) = s2c.pop_front() {
                     let mut resp = Vec::new();
-                    if let Some(DatagramEvent::ConnectionEvent(_, cev)) =
-                        cli_ep.handle(
+                    if let Some(DatagramEvent::ConnectionEvent(_, cev)) = cli_ep
+                        .handle(
                             *now,
                             srv_addr,
                             None,
@@ -532,10 +539,18 @@ mod tests {
             }
         };
 
-        // Case 1: Genuine drop (no late arrival) -> stays at fast 3-packet threshold.
+        // Case 1: Genuine drop (no late arrival) -> stays at fast 3-packet
+        // threshold.
         {
-            let (mut cli_ep, ch, mut cli_conn, cli_addr, mut srv_ep, srv_addr, mut now) =
-                make_pair(true);
+            let (
+                mut cli_ep,
+                ch,
+                mut cli_conn,
+                cli_addr,
+                mut srv_ep,
+                srv_addr,
+                mut now,
+            ) = make_pair(true);
             let mut srv_conn = None;
             let mut held = Vec::new();
             drive_pair(
@@ -568,10 +583,18 @@ mod tests {
             assert_eq!(cli_conn.effective_packet_threshold(), 3);
         }
 
-        // Case 2: Out-of-order late arrival -> escalates adaptive packet_threshold into 16..=256.
+        // Case 2: Out-of-order late arrival -> escalates adaptive
+        // packet_threshold into 16..=256.
         {
-            let (mut cli_ep, ch, mut cli_conn, cli_addr, mut srv_ep, srv_addr, mut now) =
-                make_pair(true);
+            let (
+                mut cli_ep,
+                ch,
+                mut cli_conn,
+                cli_addr,
+                mut srv_ep,
+                srv_addr,
+                mut now,
+            ) = make_pair(true);
             let mut srv_conn = None;
             let mut held = Vec::new();
             drive_pair(
@@ -632,7 +655,8 @@ mod tests {
             let updated = cli_conn.effective_packet_threshold();
             assert!(
                 (16..=256).contains(&updated),
-                "expected adaptive packet_threshold in 16..=256 after reordering, got {updated}"
+                "expected adaptive packet_threshold in 16..=256 after reordering, \
+                 got {updated}"
             );
         }
     }

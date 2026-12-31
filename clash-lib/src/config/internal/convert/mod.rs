@@ -108,7 +108,8 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| {
-            let parsed = crate::proxy::quic_cc::QuicCongestionProfile::parse_strict(s);
+            let parsed =
+                crate::proxy::quic_cc::QuicCongestionProfile::parse_strict(s);
             if parsed.is_none() {
                 warn!(
                     "ignoring unknown experimental.quic-congestion-controller '{s}'"
@@ -218,7 +219,7 @@ mod quic_cc_tests {
 
     #[test]
     fn experimental_quic_congestion_controller_applies_only_to_generic_or_unset_proxies()
-    {
+     {
         let yaml = r#"
 experimental:
   quic-congestion-controller: bbr3-adaptive
