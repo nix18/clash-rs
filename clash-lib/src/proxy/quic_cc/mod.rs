@@ -703,9 +703,8 @@ mod tests {
         }
 
         crate::setup_default_crypto_provider();
-        let cert =
-            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-                .unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .unwrap();
         let cert_der = cert.cert.der().clone();
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             cert.signing_key.serialize_der().into(),
@@ -748,9 +747,8 @@ mod tests {
             );
             let t0 = Instant::now();
             let mut now = t0;
-            let (ch, mut cli_conn) = cli_ep
-                .connect(now, cli_cfg, srv_addr, "localhost")
-                .unwrap();
+            let (ch, mut cli_conn) =
+                cli_ep.connect(now, cli_cfg, srv_addr, "localhost").unwrap();
             let mut srv_conn: Option<(ConnectionHandle, Connection)> = None;
             let mut wire = BinaryHeap::<Reverse<WirePkt>>::new();
             let mut seq = 0u64;
