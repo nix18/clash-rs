@@ -18,13 +18,14 @@ English | [简体中文](README.zh_CN.md)
 
 ## Clash Macaron Fork Notes
 
-This fork ([nix18/clash-rs](https://github.com/nix18/clash-rs)) tracks upstream [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) (currently synced to **`master` `ada20659`** past `v0.14.1`) on its default branch `clash-macaron` and publishes desktop release builds for [Clash Macaron](https://github.com/nix18/clash-macaron).
+This fork ([nix18/clash-rs](https://github.com/nix18/clash-rs)) tracks upstream [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) (currently synced to **`master` `5ff9d038`** past `v0.14.1`) on its default branch `clash-macaron` and publishes desktop release builds for [Clash Macaron](https://github.com/nix18/clash-macaron).
 
 ### Fork Customizations & Merged Upstream Contributions
 
 - **Submitted upstream PRs (pending review)**:
   - [#2020](https://github.com/oxi-proxy/clash-rs/pull/2020) (`perf(geodata)`), [#2022](https://github.com/oxi-proxy/clash-rs/pull/2022) (`perf(router)`), [#2023](https://github.com/oxi-proxy/clash-rs/pull/2023) (`perf(tls)`), [#2025](https://github.com/oxi-proxy/clash-rs/pull/2025) (`perf(transports)`), [#2026](https://github.com/oxi-proxy/clash-rs/pull/2026) (`perf(dispatcher,http)`), [#2027](https://github.com/oxi-proxy/clash-rs/pull/2027) (`perf(udp)`), [#2028](https://github.com/oxi-proxy/clash-rs/pull/2028) (`perf(netstack)`), and [#2029](https://github.com/oxi-proxy/clash-rs/pull/2029) (`fix(win)` IPv6 bind & ShadowQUIC dual-stack guard).
 - **Fork-specific desktop additions**:
+  - **QUIC BBRv3 upgrade, adaptive presets & reordering tolerance (`v0.14.1.9`)**: synced `clash-macaron` to upstream `master` (`5ff9d038`, `#2032` & `#2034`), upgraded both TUIC v5 and Hysteria2 non-Brutal fallback from legacy BBRv1 to IETF `draft-ietf-ccwg-bbr-06` BBRv3 (`bbr` / `bbr3` default, preserving `bbr1` / `bbrv1` opt-in), added empirically validated presets **`bbr3-adaptive`** (RTT-gated AutoRTT12 + adaptive RFC 9002 `packet_threshold` escalation on confirmed reordering), **`bbr3-low-latency`** (low-jitter interactive), and **`bbr3-high-hop`** (AutoRTT12 + `packet_threshold=256, time_threshold=1.25`), plus global `experimental.quic-congestion-controller` support across both `proxies` and `proxy-providers`, and enabled `opt-level = 3` for `wind-quinn` / `wind-quinn-proto`.
   - **Upstream sync & TLS vectored-write fix (`v0.14.1.8`)**: synced `clash-macaron` to upstream `master` (`ada20659`, including Rust `1.101.0` CI toolchain, prebuilt Darling image, upstream-merged `#1999`–`#2004`, `#2021`, `#2024`, `#2006`–`#2018`, and `#2033`), forwarded `poll_write_vectored` and `is_write_vectored` in `LazyReadAhead<S>` (eliminating TLS/gRPC `writev` upload regression), and added the Windows IPv4-only ShadowQUIC native-IPv6 peer guard in `BoundSocketFactory`.
   - **Performance & memory optimization pack (`v0.14.1.5`)**:
     - Streaming protobuf wire-index for `geosite.dat` + succinct `DomainSet` in `SuccinctMatcherGroup` + release raw GeoSite bytes when no `Classical` rule-provider exists (**−70% to −84%** Private RAM and **−46% to −50%** Peak WS on real GeoIP/GeoSite configs).

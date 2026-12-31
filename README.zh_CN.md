@@ -18,13 +18,14 @@
 
 ## Clash Macaron 衍生分支说明
 
-本仓库（[nix18/clash-rs](https://github.com/nix18/clash-rs)）默认分支 `clash-macaron` 基于上游 [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) 维护（当前已同步至 **`master` `ada20659`**，`v0.14.1` 之后），为 [Clash Macaron](https://github.com/nix18/clash-macaron) 提供预编译桌面端内核产物。
+本仓库（[nix18/clash-rs](https://github.com/nix18/clash-rs)）默认分支 `clash-macaron` 基于上游 [oxi-proxy/clash-rs](https://github.com/oxi-proxy/clash-rs) 维护（当前已同步至 **`master` `5ff9d038`**，`v0.14.1` 之后），为 [Clash Macaron](https://github.com/nix18/clash-macaron) 提供预编译桌面端内核产物。
 
 ### Fork 专属定制与已合入上游的贡献
 
 - **已提交上游待审的 PR**：
   - [#2020](https://github.com/oxi-proxy/clash-rs/pull/2020)（`perf(geodata)`）、[#2022](https://github.com/oxi-proxy/clash-rs/pull/2022)（`perf(router)`）、[#2023](https://github.com/oxi-proxy/clash-rs/pull/2023)（`perf(tls)`）、[#2025](https://github.com/oxi-proxy/clash-rs/pull/2025)（`perf(transports)`）、[#2026](https://github.com/oxi-proxy/clash-rs/pull/2026)（`perf(dispatcher,http)`）、[#2027](https://github.com/oxi-proxy/clash-rs/pull/2027)（`perf(udp)`）、[#2028](https://github.com/oxi-proxy/clash-rs/pull/2028)（`perf(netstack)`）与 [#2029](https://github.com/oxi-proxy/clash-rs/pull/2029)（`fix(win)` IPv6 绑定与 ShadowQUIC 双栈保护）。
 - **Fork 专属桌面端增强**：
+  - **QUIC BBRv3 升级、自适应弱网预设与抗乱序优化（`v0.14.1.9`）**：同步上游 `master`（`5ff9d038`，含 `#2032`、`#2034`）；将 TUIC v5 与 Hysteria2（未协商 Brutal 带宽时的回退）统一从旧版 BBRv1 升级至标准 IETF `draft-ietf-ccwg-bbr-06` BBRv3（`bbr`/`bbr3` 为默认，保留 `bbr1`/`bbrv1` 兼容）；新增 **`bbr3-adaptive`**（RTT 门控自适应丢包容忍 AutoRTT12 + 基于真实乱序确认的自适应 RFC 9002 `packet_threshold` 阶梯提升）、**`bbr3-low-latency`**（低抖动交互）与 **`bbr3-high-hop`**（高跃点多路径 `packet_threshold=256, time_threshold=1.25`）预设；支持 `experimental.quic-congestion-controller` 全局默认覆盖 `proxies` 与 `proxy-providers`；并为 `wind-quinn` / `wind-quinn-proto` 启用 `opt-level = 3`。
   - **上游主干同步与 TLS 向量写入修复（`v0.14.1.8`）**：将 `clash-macaron` 同步至上游最新 `master`（`ada20659`，含 Rust `1.101.0` 工具链、预构建 Darling 镜像，以及已合入的 `#1999`–`#2004`、`#2021`、`#2024`、`#2006`–`#2018`、`#2033`）；在 `LazyReadAhead<S>` 补齐 `poll_write_vectored` 与 `is_write_vectored` 透传（彻底消除 TLS/gRPC `writev` 上行退化）；补充 Windows 纯 IPv4 网卡上 ShadowQUIC 原生 IPv6 对端拦截。
   - **全栈转发性能与内存优化（`v0.14.1.5`）**：
     - `geosite.dat` 按需流式线缆索引、`SuccinctMatcherGroup` 改用零分配 `DomainSet` 及无 `Classical` 规则集时释放原始 GeoSite 字节（真实 GeoIP/GeoSite 配置下 Private 内存下降 **70%–84%**，峰值工作集下降 **46%–50%**）。
