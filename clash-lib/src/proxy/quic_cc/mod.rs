@@ -660,4 +660,290 @@ mod tests {
             );
         }
     }
+
+    /// Drives a real `wind_quinn_proto::Connection` with `Bbr3Config` across a
+    /// quantized 15.625ms OS timer (default Windows Tokio tick) vs a 1ms timer,
+    /// verifying that BBRv3 reaches near-line-rate throughput on both instead
+    /// of stalling at `send_quantum / 15.6ms`.
+    #[cfg(feature = "tuic")]
+    #[test]
+    fn wind_bbr3_keeps_throughput_on_windows_15ms_timer() {
+        use bytes::BytesMut;
+        use std::{
+            cmp::Reverse,
+            collections::BinaryHeap,
+            net::{IpAddr, Ipv4Addr, SocketAddr},
+            time::Instant,
+        };
+        use wind_quinn_proto::{
+            ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir,
+            Endpoint, EndpointConfig, ServerConfig, TransportConfig,
+            congestion::Bbr3Config,
+            crypto::rustls::{QuicClientConfig, QuicServerConfig},
+        };
+
+        #[derive(Eq, PartialEq)]
+        struct WirePkt {
+            arrival: Instant,
+            seq: u64,
+            to_server: bool,
+            data: Vec<u8>,
+        }
+        impl Ord for WirePkt {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                self.arrival
+                    .cmp(&other.arrival)
+                    .then_with(|| self.seq.cmp(&other.seq))
+            }
+        }
+        impl PartialOrd for WirePkt {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        crate::setup_default_crypto_provider();
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+                .unwrap();
+        let cert_der = cert.cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            cert.signing_key.serialize_der().into(),
+        );
+        let server_tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let sim_goodput_mbps = |timer_tick: Duration| -> f64 {
+            let mut transport = TransportConfig::default();
+            transport
+                .congestion_controller_factory(Arc::new(Bbr3Config::default()))
+                .stream_receive_window(8u32.saturating_mul(1024 * 1024).into())
+                .receive_window(16u32.saturating_mul(1024 * 1024).into())
+                .send_window(16 * 1024 * 1024);
+            let t = Arc::new(transport);
+            let mut cli_cfg = ClientConfig::new(Arc::new(
+                QuicClientConfig::try_from(client_tls.clone()).unwrap(),
+            ));
+            cli_cfg.transport_config(t.clone());
+            let mut srv_cfg = ServerConfig::with_crypto(Arc::new(
+                QuicServerConfig::try_from(server_tls.clone()).unwrap(),
+            ));
+            srv_cfg.transport_config(t);
+
+            let cli_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 20001);
+            let srv_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 20002);
+            let mut cli_ep =
+                Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
+            let mut srv_ep = Endpoint::new(
+                Arc::new(EndpointConfig::default()),
+                Some(Arc::new(srv_cfg)),
+                true,
+            );
+            let t0 = Instant::now();
+            let mut now = t0;
+            let (ch, mut cli_conn) = cli_ep
+                .connect(now, cli_cfg, srv_addr, "localhost")
+                .unwrap();
+            let mut srv_conn: Option<(ConnectionHandle, Connection)> = None;
+            let mut wire = BinaryHeap::<Reverse<WirePkt>>::new();
+            let mut seq = 0u64;
+            let mut fwd_free_at = t0;
+            let one_way = Duration::from_millis(80); // 160ms RTT LFN
+            let rate_bps = 80_000_000.0; // 80 Mbps
+            let chunk = vec![0xABu8; 64 * 1024];
+            let mut cli_sid = None;
+            let mut srv_sid = None;
+            let mut start_tx: Option<Instant> = None;
+            let mut delivered = 0u64;
+            let mut buf = Vec::with_capacity(65536);
+
+            let quantize = |requested: Instant| -> Instant {
+                let tick_ns = timer_tick.as_nanos();
+                if tick_ns == 0 {
+                    return requested;
+                }
+                let rel = requested.saturating_duration_since(t0).as_nanos();
+                let k = rel.div_ceil(tick_ns).max(1);
+                t0 + Duration::from_nanos((k * tick_ns) as u64)
+            };
+
+            let mut cli_timer: Option<Instant> = None;
+            let mut srv_timer: Option<Instant> = None;
+
+            for _ in 0..250_000 {
+                while let Some(Reverse(top)) = wire.peek() {
+                    if top.arrival > now {
+                        break;
+                    }
+                    let pkt = wire.pop().unwrap().0;
+                    let mut resp = Vec::new();
+                    if pkt.to_server {
+                        if let Some(ev) = srv_ep.handle(
+                            now,
+                            cli_addr,
+                            None,
+                            None,
+                            BytesMut::from(pkt.data.as_slice()),
+                            &mut resp,
+                        ) {
+                            match ev {
+                                DatagramEvent::NewConnection(inc) => {
+                                    let mut ab = Vec::new();
+                                    if let Ok((sh, sc)) =
+                                        srv_ep.accept(inc, now, &mut ab, None)
+                                    {
+                                        srv_conn = Some((sh, sc));
+                                    }
+                                }
+                                DatagramEvent::ConnectionEvent(_, cev) => {
+                                    if let Some((_, sc)) = srv_conn.as_mut() {
+                                        sc.handle_event(cev);
+                                    }
+                                }
+                                DatagramEvent::Response(tx) => {
+                                    seq += 1;
+                                    wire.push(Reverse(WirePkt {
+                                        arrival: now + one_way,
+                                        seq,
+                                        to_server: false,
+                                        data: resp[..tx.size].to_vec(),
+                                    }));
+                                }
+                            }
+                        }
+                    } else if let Some(DatagramEvent::ConnectionEvent(_, cev)) =
+                        cli_ep.handle(
+                            now,
+                            srv_addr,
+                            None,
+                            None,
+                            BytesMut::from(pkt.data.as_slice()),
+                            &mut resp,
+                        )
+                    {
+                        cli_conn.handle_event(cev);
+                    }
+                }
+
+                if cli_timer.is_some_and(|t| t <= now) {
+                    cli_conn.handle_timeout(now);
+                }
+                if srv_timer.is_some_and(|t| t <= now)
+                    && let Some((_, sc)) = srv_conn.as_mut()
+                {
+                    sc.handle_timeout(now);
+                }
+
+                while cli_conn.poll().is_some() {}
+                if cli_sid.is_none() {
+                    cli_sid = cli_conn.streams().open(Dir::Uni);
+                }
+                if let Some(sid) = cli_sid {
+                    let mut s = cli_conn.send_stream(sid);
+                    while matches!(s.write(&chunk), Ok(n) if n > 0) {}
+                }
+                if let Some((_, sc)) = srv_conn.as_mut() {
+                    while sc.poll().is_some() {}
+                    if srv_sid.is_none() {
+                        srv_sid = sc.streams().accept(Dir::Uni);
+                    }
+                    if let Some(sid) = srv_sid {
+                        if start_tx.is_none() {
+                            start_tx = Some(now);
+                        }
+                        let mut r = sc.recv_stream(sid);
+                        if let Ok(mut chs) = r.read(true) {
+                            while let Ok(Some(c)) = chs.next(65536) {
+                                delivered += c.bytes.len() as u64;
+                            }
+                        }
+                    }
+                }
+
+                if let Some(t_begin) = start_tx
+                    && now.saturating_duration_since(t_begin)
+                        >= Duration::from_secs(6)
+                {
+                    break;
+                }
+
+                while let Some(ev) = cli_conn.poll_endpoint_events() {
+                    if let Some(cev) = cli_ep.handle_event(ch, ev) {
+                        cli_conn.handle_event(cev);
+                    }
+                }
+                while let Some(tx) = cli_conn.poll_transmit(now, 1, &mut buf) {
+                    let pkt_data = buf[..tx.size].to_vec();
+                    buf.clear();
+                    let ser = Duration::from_secs_f64(
+                        (pkt_data.len() as f64 * 8.0) / rate_bps,
+                    );
+                    let dep = fwd_free_at.max(now) + ser;
+                    fwd_free_at = dep;
+                    seq += 1;
+                    wire.push(Reverse(WirePkt {
+                        arrival: dep + one_way,
+                        seq,
+                        to_server: true,
+                        data: pkt_data,
+                    }));
+                }
+                cli_timer = cli_conn.poll_timeout().map(quantize);
+
+                if let Some((sh, sc)) = srv_conn.as_mut() {
+                    while let Some(ev) = sc.poll_endpoint_events() {
+                        if let Some(cev) = srv_ep.handle_event(*sh, ev) {
+                            sc.handle_event(cev);
+                        }
+                    }
+                    while let Some(tx) = sc.poll_transmit(now, 1, &mut buf) {
+                        let pkt_data = buf[..tx.size].to_vec();
+                        buf.clear();
+                        seq += 1;
+                        wire.push(Reverse(WirePkt {
+                            arrival: now + one_way,
+                            seq,
+                            to_server: false,
+                            data: pkt_data,
+                        }));
+                    }
+                    srv_timer = sc.poll_timeout();
+                }
+
+                let next = [wire.peek().map(|p| p.0.arrival), cli_timer, srv_timer]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                match next {
+                    Some(t) => now = t.max(now),
+                    None => break,
+                }
+            }
+
+            let secs = start_tx
+                .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                .unwrap_or(1.0)
+                .max(0.001);
+            (delivered as f64 * 8.0) / (secs * 1_000_000.0)
+        };
+
+        let sub_ms = sim_goodput_mbps(Duration::from_millis(1));
+        let win_15ms = sim_goodput_mbps(Duration::from_micros(15_625));
+        assert!(
+            sub_ms >= 50.0,
+            "1ms timer BBRv3 80M/160ms goodput too low: {sub_ms:.1} Mbps"
+        );
+        assert!(
+            win_15ms >= 50.0,
+            "15.625ms Windows timer BBRv3 80M/160ms goodput regressed: \
+             {win_15ms:.1} Mbps (1ms was {sub_ms:.1} Mbps)"
+        );
+    }
 }

@@ -1287,13 +1287,17 @@ impl Connection {
                     debug!("path validation failed");
                     if let Some((_, prev)) = self.prev_path.take() {
                         self.path = prev;
+                        self.path.pacing.cancel_timer();
                         self.set_loss_detection_timer(now);
                         self.events.push_back(Event::PathUpdated);
                     }
                     self.path.challenge = None;
                     self.path.challenge_pending = false;
                 }
-                Timer::Pacing => trace!("pacing timer expired"),
+                Timer::Pacing => {
+                    trace!("pacing timer expired");
+                    self.path.pacing.on_timer_expired(now);
+                }
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();

@@ -26,6 +26,16 @@ pub(super) struct Pacer {
     burst_sent: u64,
     /// Start of the current burst, or `None` prior to the first burst
     burst_start: Option<Instant>,
+    /// Active pacing timer request `(armed_at, expected_wake)` set when `delay_at_rate` blocks
+    pending_timer: Option<(Instant, Instant)>,
+    /// Sliding window of recent `Timer::Pacing` `(overshoot, estimated_tick)` samples
+    recent_timer_samples: [(Duration, Duration); COARSE_TIMER_WINDOW],
+    /// Number of valid entries in `recent_timer_samples` (`0..=COARSE_TIMER_WINDOW`)
+    timer_sample_count: u8,
+    /// Next write index into `recent_timer_samples`
+    timer_sample_idx: u8,
+    /// Current coarse-timer tick estimate used to distinguish 1-tick vs multi-tick sleeps
+    estimated_tick: Duration,
 }
 
 /// Inputs a window-derived [`Pacer::capacity`] was calculated from
@@ -57,7 +67,89 @@ impl Pacer {
             quantum: capacity,
             burst_sent: 0,
             burst_start: None,
+            pending_timer: None,
+            recent_timer_samples: [(Duration::ZERO, Duration::ZERO); COARSE_TIMER_WINDOW],
+            timer_sample_count: 0,
+            timer_sample_idx: 0,
+            estimated_tick: Duration::ZERO,
         }
+    }
+
+    /// Clears any armed pacing-timer expectation (e.g. when rolling back a failed path migration).
+    pub(super) fn cancel_timer(&mut self) {
+        self.pending_timer = None;
+    }
+
+    /// Records the actual expiration instant of `Timer::Pacing` from `Connection::handle_timeout`.
+    ///
+    /// Measuring overshoot only on genuine pacing-timer expirations prevents cwnd-limited or
+    /// app-limited pauses from being misattributed to OS timer coarseness.
+    pub(super) fn on_timer_expired(&mut self, now: Instant) {
+        let Some((armed_at, expected_wake)) = self.pending_timer.take() else {
+            return;
+        };
+        if now < expected_wake {
+            return;
+        }
+        let overshoot = now.saturating_duration_since(expected_wake);
+        // Ignore >40ms stalls (idle/suspend/debugger pauses) so they cannot poison the window.
+        if overshoot > MAX_PACING_STALL_SAMPLE {
+            return;
+        }
+
+        let requested_sleep = expected_wake.saturating_duration_since(armed_at);
+        let actual_sleep = now.saturating_duration_since(armed_at);
+        // On a quantized OS tick grid (e.g. Windows 15.625ms or 10ms HZ=100), a 1-tick sleep
+        // (`requested_sleep <= tick`) has `actual_sleep == tick`, whereas a multi-tick sleep has
+        // `overshoot <= tick`. Recover the underlying tick period cleanly in both regimes.
+        let tick_sample = if overshoot > TARGET_BURST_INTERVAL {
+            let single_tick_bound = if self.estimated_tick.is_zero() {
+                MAX_OBSERVED_TIMER_GRANULARITY
+            } else {
+                self.estimated_tick
+            };
+            if actual_sleep <= MAX_OBSERVED_TIMER_GRANULARITY
+                && requested_sleep <= single_tick_bound
+            {
+                actual_sleep
+            } else {
+                overshoot.min(MAX_OBSERVED_TIMER_GRANULARITY)
+            }
+        } else {
+            overshoot
+        };
+
+        let idx = usize::from(self.timer_sample_idx);
+        self.recent_timer_samples[idx] = (overshoot, tick_sample);
+        self.timer_sample_idx = ((idx + 1) % COARSE_TIMER_WINDOW) as u8;
+        if usize::from(self.timer_sample_count) < COARSE_TIMER_WINDOW {
+            self.timer_sample_count += 1;
+        }
+
+        let count = usize::from(self.timer_sample_count);
+        let mut max_coarse_tick = Duration::ZERO;
+        for &(ov, tick) in &self.recent_timer_samples[..count] {
+            if ov > TARGET_BURST_INTERVAL {
+                max_coarse_tick = max_coarse_tick.max(tick);
+            }
+        }
+        self.estimated_tick = max_coarse_tick;
+    }
+
+    /// Returns the active coarse timer tick period when at least `COARSE_TIMER_MIN_HITS` of the
+    /// last `COARSE_TIMER_WINDOW` pacing timers overshot `TARGET_BURST_INTERVAL`.
+    fn coarse_timer_tick(&self) -> Option<Duration> {
+        let count = usize::from(self.timer_sample_count);
+        let mut coarse_hits = 0usize;
+        let mut max_tick = Duration::ZERO;
+        for &(ov, tick) in &self.recent_timer_samples[..count] {
+            if ov > TARGET_BURST_INTERVAL {
+                coarse_hits += 1;
+                max_tick = max_tick.max(tick);
+            }
+        }
+        (coarse_hits >= COARSE_TIMER_MIN_HITS && max_tick > TARGET_BURST_INTERVAL)
+            .then_some(max_tick)
     }
 
     /// Obtains the `max_bytes_per_second` used when this [`Pacer`] was constructed.
@@ -111,6 +203,7 @@ impl Pacer {
             );
         }
 
+        self.pending_timer = None;
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
         let inputs = WindowInputs { window, mtu };
         if self.last_window_inputs != Some(inputs) {
@@ -181,12 +274,34 @@ impl Pacer {
             .min(self.max_bytes_per_second.unwrap_or(u64::MAX))
             .max(1);
 
-        // Size bucket capacity to absorb late timer wakeups without dropping refilled tokens
-        self.capacity = rate_capacity(rate, mtu);
-        self.tokens = self.tokens.min(self.capacity);
-        self.quantum = send_quantum
-            .unwrap_or(self.capacity)
-            .clamp(u64::from(mtu), self.capacity);
+        // On sub-2ms timers (Linux/macOS, Windows with timeBeginPeriod(1)), preserve exact
+        // upstream bucket capacity and BBRv3 `send_quantum`. When a coarse quantized OS timer is
+        // consistently observed (e.g. default Windows 15.625ms tick), size `quantum` to ~1 tick
+        // (+2ms margin, bounded by `MAX_BURST_SIZE * mtu`) and `capacity = 2 * quantum` so
+        // refilled tokens are retained across tick boundaries and average throughput stays at
+        // 100% of `pacing_rate` instead of stalling at `send_quantum / 15.6ms`.
+        if let Some(tick) = self.coarse_timer_tick() {
+            let mtu_u64 = u64::from(mtu);
+            let burst_interval = tick + TARGET_BURST_INTERVAL;
+            let tick_bytes =
+                ((rate as u128 * burst_interval.as_nanos()) / 1_000_000_000) as u64;
+            let rounded_bytes = if mtu_u64 > 0 {
+                tick_bytes.div_ceil(mtu_u64).saturating_mul(mtu_u64)
+            } else {
+                0
+            };
+            let target_quantum = rounded_bytes.clamp(mtu_u64, MAX_BURST_SIZE * mtu_u64);
+            self.quantum = target_quantum;
+            self.capacity = target_quantum.saturating_mul(2);
+            self.tokens = self.tokens.min(self.capacity);
+        } else {
+            // Size bucket capacity to absorb late timer wakeups without dropping refilled tokens
+            self.capacity = rate_capacity(rate, mtu);
+            self.tokens = self.tokens.min(self.capacity);
+            self.quantum = send_quantum
+                .unwrap_or(self.capacity)
+                .clamp(u64::from(mtu), self.capacity);
+        }
         self.last_window_inputs = None;
 
         let elapsed = self.elapsed_since_prev(now);
@@ -212,6 +327,7 @@ impl Pacer {
             if self.burst_sent == 0 {
                 self.burst_start = Some(now);
             }
+            self.pending_timer = None;
             return None;
         }
 
@@ -219,11 +335,13 @@ impl Pacer {
         // until `next_burst_at`.
         let deficit = self.quantum.saturating_sub(self.tokens);
         let tokens_ready_at = now + Duration::from_secs_f64(deficit as f64 / rate as f64);
-        if fits_in_burst {
-            Some(tokens_ready_at)
+        let wake_at = if fits_in_burst {
+            tokens_ready_at
         } else {
-            Some(tokens_ready_at.max(next_burst_at))
-        }
+            tokens_ready_at.max(next_burst_at)
+        };
+        self.pending_timer = Some((now, wake_at));
+        Some(wake_at)
     }
 
     fn elapsed_since_prev(&self, now: Instant) -> Duration {
@@ -291,6 +409,18 @@ const TARGET_BURST_INTERVAL: Duration = Duration::from_millis(2);
 ///
 /// Takes precedence over [`MIN_BURST_SIZE`].
 const MAX_BURST_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Upper cap on dynamically observed userspace timer overshoot (covers Windows' 15.625ms tick).
+const MAX_OBSERVED_TIMER_GRANULARITY: Duration = Duration::from_millis(20);
+
+/// Pacing timer overshoots above this threshold are treated as idle/scheduler stalls, not tick quantization.
+const MAX_PACING_STALL_SAMPLE: Duration = Duration::from_millis(40);
+
+/// Sliding window size of recent `Timer::Pacing` expirations used to detect coarse OS timers.
+const COARSE_TIMER_WINDOW: usize = 8;
+
+/// Minimum coarse samples (`> TARGET_BURST_INTERVAL`) within `COARSE_TIMER_WINDOW` before adapting.
+const COARSE_TIMER_MIN_HITS: usize = 3;
 
 /// Minimum number of datagrams to batch together, so long as we won't have to wait for more than
 /// [`MAX_BURST_INTERVAL`]
@@ -406,6 +536,7 @@ mod tests {
                     max_burst = max_burst.max(burst);
                     burst = 0;
                     at = timer(resume);
+                    pacer.on_timer_expired(at);
                 }
             }
         }
@@ -1116,5 +1247,148 @@ mod tests {
             sent + slack >= expected,
             "emitted {sent} bytes in {SECONDS}s, underrunning the {expected} byte ceiling"
         );
+    }
+
+    #[test]
+    fn rate_path_keeps_pacing_rate_on_windows_15ms_quantized_timer() {
+        const SECONDS: u64 = 2;
+        let tick = Duration::from_micros(15_625);
+        let mtu = 1400u16;
+        let rtt = Duration::from_millis(100);
+        let window = 4_000_000u64;
+
+        for rate_bps in [
+            155_000u64,     // 1.24 Mbps (integer-MTU quantization edge)
+            235_000u64,     // 1.88 Mbps (BBRv3 Startup range)
+            500_000u64,     // 4 Mbps
+            6_250_000u64,   // 50 Mbps
+            12_500_000u64,  // 100 Mbps
+        ] {
+            let start = Instant::now();
+            let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+            let bbr_quantum = (rate_bps / 1000).clamp(2 * u64::from(mtu), 64 * 1024);
+            let metrics = paced_metrics(window, rate_bps, bbr_quantum);
+
+            let DriveStats {
+                sent, max_burst, ..
+            } = drive_with_timer(
+                &mut pacer,
+                rtt,
+                mtu,
+                start,
+                Duration::from_secs(SECONDS),
+                &metrics,
+                |requested| {
+                    let elapsed = requested.saturating_duration_since(start);
+                    let ticks = elapsed.as_nanos().div_ceil(tick.as_nanos()).max(1);
+                    start + Duration::from_nanos((ticks * tick.as_nanos()) as u64)
+                },
+            );
+
+            let expected = rate_bps * SECONDS;
+            let slack = expected / 15; // allow ~6.6% startup/boundary tolerance
+            assert!(
+                sent + slack >= expected,
+                "rate={rate_bps} B/s on 15.625ms tick: sent {sent} vs expected {expected}"
+            );
+            assert!(
+                sent <= expected + slack,
+                "rate={rate_bps} B/s on 15.625ms tick: overshot {sent} vs expected {expected}"
+            );
+            assert!(
+                max_burst <= MAX_BURST_SIZE * u64::from(mtu) + u64::from(mtu),
+                "rate={rate_bps} B/s burst {max_burst} exceeded MAX_BURST_SIZE * mtu"
+            );
+        }
+
+        // `max_bytes_per_second` must bound coarse-mode burst size even when controller reports a large `send_quantum`.
+        let start = Instant::now();
+        let mut limited = Pacer::new(rtt, window, mtu, Some(11_000), start);
+        let oversized_metrics = paced_metrics(window, TEST_PACING_RATE, 64 * 1024);
+        let DriveStats { max_burst, .. } = drive_with_timer(
+            &mut limited,
+            rtt,
+            mtu,
+            start,
+            Duration::from_secs(1),
+            &oversized_metrics,
+            |requested| {
+                let elapsed = requested.saturating_duration_since(start);
+                let ticks = elapsed.as_nanos().div_ceil(tick.as_nanos()).max(1);
+                start + Duration::from_nanos((ticks * tick.as_nanos()) as u64)
+            },
+        );
+        assert!(
+            limited.coarse_timer_tick().is_some(),
+            "expected coarse timer mode to engage on 15.625ms ticks at 11 KB/s"
+        );
+        assert!(
+            max_burst <= 2 * u64::from(mtu),
+            "coarse-mode burst {max_burst} bypassed max_bytes_per_second ceiling"
+        );
+    }
+
+    #[test]
+    fn rate_path_ignores_transient_stalls_and_decays_back_to_fine_timer() {
+        let mtu = 1400u16;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000u64;
+        let rate_bps = TEST_PACING_RATE;
+        let fine_quantum = rate_bps / 1000;
+        let metrics = paced_metrics(window, rate_bps, fine_quantum);
+
+        let mut now = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, None, now);
+
+        // Two transient 25ms scheduler hiccups (< COARSE_TIMER_MIN_HITS) must NOT activate coarse mode.
+        for _ in 0..2 {
+            let (resume, _) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).unwrap();
+            now = resume + Duration::from_millis(25);
+            pacer.on_timer_expired(now);
+            assert_eq!(pacer.coarse_timer_tick(), None);
+        }
+
+        // A third coarse wakeup activates coarse mode (~15.6ms ticks).
+        let (resume, _) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).unwrap();
+        now = resume + Duration::from_millis(15);
+        pacer.on_timer_expired(now);
+        assert!(pacer.coarse_timer_tick().is_some());
+
+        // Returning to accurate sub-ms wakeups decays back to fine pacing within COARSE_TIMER_WINDOW.
+        for _ in 0..COARSE_TIMER_WINDOW {
+            let (resume, _) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).unwrap();
+            now = resume + Duration::from_micros(200);
+            pacer.on_timer_expired(now);
+        }
+        assert_eq!(pacer.coarse_timer_tick(), None);
+        assert_eq!(pacer.quantum, fine_quantum);
+    }
+
+    #[test]
+    fn cwnd_pause_and_window_path_switch_do_not_trigger_coarse_timer() {
+        let mtu = 1400u16;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000u64;
+        let metrics = paced_metrics(window, TEST_PACING_RATE, TEST_PACING_RATE / 1000);
+
+        let mut now = Instant::now();
+        let mut pacer = Pacer::new(rtt, window, mtu, None, now);
+
+        // Simulate 5 rounds where Timer::Pacing fires accurately (+0.2ms), then cwnd/app pauses 25ms.
+        for _ in 0..5 {
+            let (resume, _) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).unwrap();
+            let timer_at = resume + Duration::from_micros(200);
+            pacer.on_timer_expired(timer_at);
+            now = timer_at + Duration::from_millis(25);
+        }
+        assert_eq!(pacer.coarse_timer_tick(), None);
+
+        // Switching from rate path to window path must clear `pending_timer`.
+        let (resume, _) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).unwrap();
+        assert!(pacer.pending_timer.is_some());
+        let _ = pacer.delay(rtt, u64::from(mtu), mtu, now, &unpaced_metrics(window));
+        assert!(pacer.pending_timer.is_none());
+        pacer.on_timer_expired(resume + Duration::from_millis(15));
+        assert_eq!(pacer.coarse_timer_tick(), None);
     }
 }
