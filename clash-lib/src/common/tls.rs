@@ -102,16 +102,15 @@ pub(crate) fn shared_doh_client_config(verify_hostname: bool) -> Arc<ClientConfi
 }
 
 #[derive(Hash, PartialEq, Eq)]
-struct ProxyTlsCacheKey {
+struct ProxyVerifierCacheKey {
     skip_cert_verify: bool,
     fingerprint: Option<String>,
-    alpn: Vec<Vec<u8>>,
-    client_fingerprint: Option<ClientFingerprint>,
 }
 
-type ProxyTlsCacheMap = HashMap<ProxyTlsCacheKey, Weak<ClientConfig>>;
+type ProxyVerifierCacheMap =
+    HashMap<ProxyVerifierCacheKey, Weak<DefaultTlsVerifier>>;
 
-static PROXY_TLS_CACHE: LazyLock<Mutex<ProxyTlsCacheMap>> =
+static PROXY_VERIFIER_CACHE: LazyLock<Mutex<ProxyVerifierCacheMap>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn normalize_fingerprint(fingerprint: Option<String>) -> Option<String> {
@@ -120,51 +119,66 @@ fn normalize_fingerprint(fingerprint: Option<String>) -> Option<String> {
         .map(|x| x.trim().replace(':', "").to_ascii_lowercase())
 }
 
-/// Interns immutable proxy `ClientConfig`s (without mTLS) via `Weak` entries
-/// so large proxy lists share configs and session caches instead of creating
-/// hundreds of independent `ClientSessionMemoryCache(256)` instances.
-pub(crate) fn shared_proxy_client_config(
+/// Interns immutable `DefaultTlsVerifier` instances via `Weak` entries so large
+/// proxy lists share verifier `Arc`s (backed by `GLOBAL_PKI_VERIFIER` and
+/// `GLOBAL_ROOT_STORE`) while automatically reclaiming entries on reload.
+pub(crate) fn shared_proxy_verifier(
     skip_cert_verify: bool,
     fingerprint: Option<String>,
-    alpn: Vec<Vec<u8>>,
-    client_fingerprint: Option<ClientFingerprint>,
-) -> io::Result<Arc<ClientConfig>> {
+) -> Arc<DefaultTlsVerifier> {
     let normalized_fp = normalize_fingerprint(fingerprint);
     let effective_skip = skip_cert_verify && normalized_fp.is_none();
-    let key = ProxyTlsCacheKey {
+    let key = ProxyVerifierCacheKey {
         skip_cert_verify: effective_skip,
         fingerprint: normalized_fp.clone(),
-        alpn: alpn.clone(),
-        client_fingerprint,
     };
 
-    if let Ok(guard) = PROXY_TLS_CACHE.lock()
+    if let Ok(guard) = PROXY_VERIFIER_CACHE.lock()
         && let Some(weak) = guard.get(&key)
-        && let Some(cfg) = weak.upgrade()
+        && let Some(verifier) = weak.upgrade()
     {
-        return Ok(cfg);
+        return verifier;
     }
 
     let verifier = Arc::new(DefaultTlsVerifier::from_normalized(
         normalized_fp,
         effective_skip,
     ));
+
+    if let Ok(mut guard) = PROXY_VERIFIER_CACHE.lock() {
+        guard.retain(|_, v| v.strong_count() > 0);
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        guard.insert(key, Arc::downgrade(&verifier));
+    }
+
+    verifier
+}
+
+/// Builds a proxy `ClientConfig` that shares the interned verifier,
+/// `CryptoProvider`, and fingerprint profile while giving each proxy node an
+/// isolated 1-server (`max_servers = 1`) resumption store so nodes sharing a
+/// masquerade SNI never overwrite each other's TLS 1.3 PSK tickets.
+pub(crate) fn proxy_client_config(
+    skip_cert_verify: bool,
+    fingerprint: Option<String>,
+    alpn: Vec<Vec<u8>>,
+    tls_cert: Option<&str>,
+    tls_key: Option<&str>,
+    client_fingerprint: Option<ClientFingerprint>,
+) -> io::Result<Arc<ClientConfig>> {
+    let verifier = shared_proxy_verifier(skip_cert_verify, fingerprint);
     let mut tls_config =
-        build_tls_client_config(verifier, None, None, client_fingerprint)?;
+        build_tls_client_config(verifier, tls_cert, tls_key, client_fingerprint)?;
     if !alpn.is_empty() {
         tls_config.alpn_protocols = alpn;
     }
-    let cfg = Arc::new(tls_config);
-
-    if let Ok(mut guard) = PROXY_TLS_CACHE.lock() {
-        guard.retain(|_, v| v.strong_count() > 0);
-        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
-        guard.insert(key, Arc::downgrade(&cfg));
+    tls_config.resumption = rustls::client::Resumption::in_memory_sessions(8);
+    if std::env::var_os("SSLKEYLOGFILE").is_some() {
+        tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
     }
-
-    Ok(cfg)
+    Ok(Arc::new(tls_config))
 }
 
 fn global_root_store() -> Arc<RootCertStore> {
@@ -599,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_proxy_config_rejects_malformed_pin_without_poisoning_cache()
+    fn proxy_client_config_rejects_malformed_pin_without_poisoning_cache()
     -> anyhow::Result<()> {
         use rustls::{pki_types::PrivateKeyDer, sign::CertifiedKey};
 
@@ -654,16 +668,20 @@ mod tests {
 
         for bad_pin in [":", " "] {
             // Prime cache with skip=true first, then fetch with skip=false.
-            let c1 = shared_proxy_client_config(
+            let c1 = proxy_client_config(
                 true,
                 Some(bad_pin.to_owned()),
                 Vec::new(),
                 None,
+                None,
+                None,
             )?;
-            let c2 = shared_proxy_client_config(
+            let c2 = proxy_client_config(
                 false,
                 Some(bad_pin.to_owned()),
                 Vec::new(),
+                None,
+                None,
                 None,
             )?;
             assert!(run(c1).is_err(), "malformed pin {bad_pin:?} must reject");
@@ -674,12 +692,20 @@ mod tests {
         }
 
         // Empty pin means no pin: skip=true accepts, skip=false rejects.
-        let empty_skip =
-            shared_proxy_client_config(true, Some(String::new()), Vec::new(), None)?;
-        let empty_verify = shared_proxy_client_config(
+        let empty_skip = proxy_client_config(
+            true,
+            Some(String::new()),
+            Vec::new(),
+            None,
+            None,
+            None,
+        )?;
+        let empty_verify = proxy_client_config(
             false,
             Some(String::new()),
             Vec::new(),
+            None,
+            None,
             None,
         )?;
         assert!(run(empty_skip).is_ok());

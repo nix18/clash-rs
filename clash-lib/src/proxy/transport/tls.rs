@@ -3,7 +3,6 @@ use futures::ready;
 use std::{
     fmt, io,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -13,12 +12,7 @@ use super::{
     splice_tls::{SplicableTlsStream, record_reads},
 };
 use crate::{
-    common::{
-        tls::{
-            DefaultTlsVerifier, build_tls_client_config, shared_proxy_client_config,
-        },
-        tls_fingerprint::ClientFingerprint,
-    },
+    common::{tls::proxy_client_config, tls_fingerprint::ClientFingerprint},
     proxy::AnyStream,
 };
 
@@ -175,37 +169,14 @@ impl Client {
     pub fn new(opts: TLSOptions) -> io::Result<Self> {
         let alpn: Vec<Vec<u8>> =
             opts.alpn.into_iter().map(String::into_bytes).collect();
-        let tls_config = if opts.tls_cert.is_none()
-            && opts.tls_key.is_none()
-            && std::env::var_os("SSLKEYLOGFILE").is_none()
-        {
-            shared_proxy_client_config(
-                opts.skip_cert_verify,
-                opts.fingerprint,
-                alpn,
-                opts.client_fingerprint,
-            )?
-        } else {
-            let verifier = Arc::new(DefaultTlsVerifier::new(
-                opts.fingerprint,
-                opts.skip_cert_verify,
-            ));
-            let mut tls_config = build_tls_client_config(
-                verifier,
-                opts.tls_cert.as_deref(),
-                opts.tls_key.as_deref(),
-                opts.client_fingerprint,
-            )?;
-
-            if !alpn.is_empty() {
-                tls_config.alpn_protocols = alpn;
-            }
-
-            if std::env::var_os("SSLKEYLOGFILE").is_some() {
-                tls_config.key_log = Arc::new(rustls::KeyLogFile::new());
-            }
-            Arc::new(tls_config)
-        };
+        let tls_config = proxy_client_config(
+            opts.skip_cert_verify,
+            opts.fingerprint,
+            alpn,
+            opts.tls_cert.as_deref(),
+            opts.tls_key.as_deref(),
+            opts.client_fingerprint,
+        )?;
 
         let connector = tokio_rustls::TlsConnector::from(tls_config);
 
@@ -260,6 +231,8 @@ impl<S: crate::proxy::ProxyStream> crate::proxy::ProxyStream
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::{
         common::{
@@ -471,13 +444,65 @@ mod tests {
     }
 
     #[test]
-    fn shared_proxy_client_config_reuses_identical_profiles() -> anyhow::Result<()> {
+    fn shared_proxy_verifier_reuses_identical_profiles() {
         crate::setup_default_crypto_provider();
-        let a = shared_proxy_client_config(true, None, vec![b"h2".to_vec()], None)?;
-        let b = shared_proxy_client_config(true, None, vec![b"h2".to_vec()], None)?;
-        let c = shared_proxy_client_config(false, None, vec![b"h2".to_vec()], None)?;
+        let a = crate::common::tls::shared_proxy_verifier(true, None);
+        let b = crate::common::tls::shared_proxy_verifier(true, None);
+        let c = crate::common::tls::shared_proxy_verifier(false, None);
         assert!(Arc::ptr_eq(&a, &b));
         assert!(!Arc::ptr_eq(&a, &c));
+    }
+
+    #[tokio::test]
+    async fn distinct_tls_clients_isolate_resumption_cache() -> anyhow::Result<()> {
+        crate::setup_default_crypto_provider();
+        let make_server = || -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+            let (certs, key) = resolve_server_cert_and_key(None, None, "test")?;
+            let server = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)?;
+            Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server)))
+        };
+        let server_a = make_server()?;
+        let server_b = make_server()?;
+
+        let make_client = || {
+            Client::new(TLSOptions {
+                sni: "localhost".to_owned(),
+                skip_cert_verify: true,
+                ..Default::default()
+            })
+        };
+        let client_a = make_client()?;
+        let client_b = make_client()?;
+
+        async fn handshake(
+            client: &Client,
+            acceptor: &tokio_rustls::TlsAcceptor,
+        ) -> anyhow::Result<Option<rustls::HandshakeKind>> {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let (c, s) = tokio::join!(client.connect(near), acceptor.accept(far));
+            let mut c = c?;
+            let mut s = s?;
+            // Exchange one byte so TLS 1.3 NewSessionTicket is delivered and
+            // processed by the client before inspecting resumption state.
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            s.write_all(b"x").await?;
+            s.flush().await?;
+            let mut b = [0u8; 1];
+            c.read_exact(&mut b).await?;
+            Ok(c.into_inner().1.handshake_kind())
+        }
+
+        // Prime client_a against server_a, then handshake client_b against
+        // server_b (same SNI "localhost", different server ticket key).
+        let _ = handshake(&client_a, &server_a).await?;
+        let _ = handshake(&client_b, &server_b).await?;
+
+        // Reconnecting client_a to server_a must still resume via PSK, proving
+        // client_b did not overwrite client_a's ticket cache entry.
+        let kind = handshake(&client_a, &server_a).await?;
+        assert_eq!(kind, Some(rustls::HandshakeKind::Resumed));
         Ok(())
     }
 }
