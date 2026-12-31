@@ -1,0 +1,80 @@
+name: TUN Throughput Benchmark
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, labeled]
+    branches: ["master"]
+    paths:
+      - "clash-lib/src/proxy/tun/**"
+      - "clash-netstack/**"
+      - "oxi-tun/**"
+      - "bench/tun-benchmark.yaml"
+      - "crates/oxi-bench/**"
+      - ".github/actions/resolve-bench-target/**"
+      - ".github/workflows/_throughput-bench.yml"
+      - ".github/workflows/tun-throughput.yml"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "PR number to benchmark (e.g. 2023); converted to base..pr range (overrides commit_range)"
+        required: false
+        type: string
+        default: ""
+      commit_range:
+        description: "Commit/branch range 'base..head' (or single ref vs master, or 'none..head' to skip baseline)"
+        required: false
+        type: string
+        default: ""
+      duration:
+        description: "Measurement seconds per sample (after omit)"
+        required: false
+        type: string
+        default: "4"
+      omit:
+        description: "Warmup seconds to omit per sample"
+        required: false
+        type: string
+        default: "1"
+      runs:
+        description: "Base interleaved runs per revision"
+        required: false
+        type: string
+        default: "3"
+      post_comment:
+        description: "Post results as a comment on the target PR (only when pr is set)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ${{
+      (github.event_name != 'pull_request' ||
+       (contains(github.event.pull_request.labels.*.name, 'ci:tun') &&
+        (github.event.action != 'labeled' || github.event.label.name == 'ci:tun')))
+      && format('throughput-tun-{0}', github.event.pull_request.number || inputs.pr || inputs.commit_range || github.ref)
+      || format('throughput-tun-skip-{0}', github.run_id)
+    }}
+  cancel-in-progress: true
+
+jobs:
+  tun:
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'ci:tun') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'ci:tun'))
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/_throughput-bench.yml
+    with:
+      mode: tun
+      pr: ${{ inputs.pr }}
+      commit_range: ${{ inputs.commit_range }}
+      duration: ${{ inputs.duration }}
+      omit: ${{ inputs.omit }}
+      runs: ${{ inputs.runs }}
+      post_comment: ${{ inputs.post_comment == true }}

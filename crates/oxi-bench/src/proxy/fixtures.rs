@@ -1,4 +1,4 @@
-use crate::benchmark_process::checked;
+use crate::process::checked;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -69,8 +69,9 @@ pub struct Server {
 }
 
 pub fn servers(bindings: &Bindings) -> Result<Vec<Server>> {
-    let mut data: Value =
-        serde_yaml::from_str(include_str!("throughput-servers.yaml"))?;
+    let mut data: Value = serde_yaml::from_str(include_str!(
+        "../../../../bench/throughput-servers.yaml"
+    ))?;
     render(&mut data, bindings)?;
     let mut servers: Vec<Server> = serde_json::from_value(data)?;
     for (label, base) in [
@@ -114,10 +115,18 @@ impl Bridge {
         })
     }
 
-    pub fn start(&mut self, dir: &Path, server: Server) -> Result<(String, String)> {
+    pub fn start(
+        &mut self,
+        dir: &Path,
+        server: Server,
+        cpuset: Option<&str>,
+    ) -> Result<(String, String)> {
         let name = &server.name;
         let mut cmd = Command::new(&self.engine);
         cmd.args(["create", "--network", &self.name, "--network-alias", name]);
+        if let Some(cpus) = cpuset {
+            cmd.args(["--cpuset-cpus", cpus]);
+        }
         let config_dir = dir.join(name);
         fs::create_dir(&config_dir)?;
         for (target, path) in server.mounts {

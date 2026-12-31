@@ -1,0 +1,211 @@
+name: Resolve benchmark target and baseline refs
+description: Resolve candidate and baseline git refs from pull_request or workflow_dispatch (pr or commit_range).
+inputs:
+  pr:
+    description: Optional PR number (overrides commit_range)
+    required: false
+    default: ""
+  commit_range:
+    description: Optional commit/branch range 'base..head' (or single ref vs master, or 'none..head')
+    required: false
+    default: ""
+  github_token:
+    description: Read-only token for GitHub API lookups
+    required: true
+outputs:
+  candidate_dir:
+    description: Directory containing candidate ClashRS source ('.' or 'candidate-src')
+    value: ${{ steps.resolve.outputs.candidate_dir }}
+  candidate_fetch:
+    description: Git ref/SHA to checkout into candidate-src (empty when candidate_dir is '.')
+    value: ${{ steps.resolve.outputs.candidate_fetch }}
+  base_fetch:
+    description: Git ref/SHA to checkout into master-src (empty to skip baseline checkout)
+    value: ${{ steps.resolve.outputs.base_fetch }}
+  range_note:
+    description: Human-readable summary of the resolved target range
+    value: ${{ steps.resolve.outputs.range_note }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve target commit range
+      id: resolve
+      uses: actions/github-script@v9
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        REF_NAME: ${{ github.ref_name }}
+        INPUT_PR: ${{ inputs.pr }}
+        INPUT_COMMIT_RANGE: ${{ inputs.commit_range }}
+      with:
+        github-token: ${{ inputs.github_token }}
+        script: |
+          const { execFileSync } = require('child_process');
+          const { owner, repo } = context.repo;
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          function validateRef(ref) {
+            if (!ref || ref.startsWith('-') || /\s/.test(ref) || ref.includes('..')) {
+              throw new Error(`Invalid git ref: '${ref}'`);
+            }
+          }
+
+          async function resolveRepoSha(ref) {
+            validateRef(ref);
+            const { data } = await github.rest.repos.getCommit({ owner, repo, ref });
+            return data.sha;
+          }
+
+          function readHeadParents() {
+            const raw = execFileSync('git', ['cat-file', '-p', 'HEAD'], { encoding: 'utf8' });
+            const parents = [];
+            for (const line of raw.split('\n')) {
+              if (line === '') break;
+              const match = /^parent ([0-9a-f]+)$/.exec(line);
+              if (match) parents.push(match[1]);
+            }
+            return parents;
+          }
+
+          let candidateDir = '.';
+          let candidateFetch = '';
+          let baseFetch = '';
+          let rangeNote = '';
+
+          const eventName = process.env.EVENT_NAME || '';
+          if (eventName === 'pull_request') {
+            const prNumber = process.env.PR_NUMBER || '';
+            const prBaseSha = process.env.PR_BASE_SHA || '';
+            const parents = readHeadParents();
+            if (parents.length === 2) {
+              baseFetch = parents[0];
+              rangeNote = `PR #${prNumber} (${baseFetch.slice(0, 7)}..merge)`;
+            } else if (prBaseSha) {
+              core.warning(
+                `HEAD is not a 2-parent merge commit; falling back to PR base SHA ${prBaseSha.slice(0, 7)}`
+              );
+              baseFetch = prBaseSha;
+              rangeNote = `PR #${prNumber} (${prBaseSha.slice(0, 7)}..head)`;
+            } else {
+              throw new Error('Unable to determine baseline parent for pull_request event');
+            }
+          } else if (eventName === 'workflow_dispatch') {
+            const targetPr = (process.env.INPUT_PR || '').replace(/\s+/g, '');
+            const commitRange = (process.env.INPUT_COMMIT_RANGE || '').replace(/\s+/g, '');
+
+            if (targetPr) {
+              if (!/^[1-9][0-9]*$/.test(targetPr)) {
+                throw new Error(`Invalid PR number: ${targetPr}`);
+              }
+              const pullNumber = Number(targetPr);
+              let pr;
+              for (let attempt = 0; attempt < 5; attempt++) {
+                const { data } = await github.rest.pulls.get({
+                  owner,
+                  repo,
+                  pull_number: pullNumber,
+                });
+                pr = data;
+                if (pr.mergeable !== null || attempt === 4) {
+                  break;
+                }
+                await sleep(2000);
+              }
+              const prBaseSha = pr.base.sha;
+              const prHeadSha = pr.head.sha;
+              candidateDir = 'candidate-src';
+
+              let mergeCommit = null;
+              if (pr.mergeable !== false) {
+                try {
+                  const { data } = await github.rest.repos.getCommit({
+                    owner,
+                    repo,
+                    ref: `refs/pull/${targetPr}/merge`,
+                  });
+                  if (
+                    Array.isArray(data.parents) &&
+                    data.parents.length === 2 &&
+                    data.parents[0].sha === prBaseSha &&
+                    data.parents[1].sha === prHeadSha
+                  ) {
+                    mergeCommit = data;
+                  } else {
+                    core.warning(
+                      `PR #${targetPr} merge ref ${data.sha.slice(0, 7)} does not match current base ${prBaseSha.slice(0, 7)} and head ${prHeadSha.slice(0, 7)}; falling back to merge_base..head`
+                    );
+                  }
+                } catch (err) {
+                  if (err.status !== 404 && err.status !== 422) {
+                    throw err;
+                  }
+                }
+              }
+
+              if (mergeCommit) {
+                candidateFetch = mergeCommit.sha;
+                baseFetch = mergeCommit.parents[0].sha;
+                rangeNote = `PR #${targetPr} (${baseFetch.slice(0, 7)}..${candidateFetch.slice(0, 7)})`;
+              } else {
+                let mergeBaseSha = prBaseSha;
+                try {
+                  const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                    owner,
+                    repo,
+                    basehead: `${prBaseSha}...${prHeadSha}`,
+                  });
+                  if (cmp.merge_base_commit && cmp.merge_base_commit.sha) {
+                    mergeBaseSha = cmp.merge_base_commit.sha;
+                  }
+                } catch (err) {
+                  core.warning(
+                    `Failed to resolve merge base for PR #${targetPr} (${err.message}); falling back to PR base SHA ${prBaseSha.slice(0, 7)}`
+                  );
+                }
+                core.warning(
+                  `PR #${targetPr} merge ref unavailable or stale; falling back to PR head against merge base ${mergeBaseSha.slice(0, 7)}`
+                );
+                candidateFetch = prHeadSha;
+                baseFetch = mergeBaseSha;
+                rangeNote = `PR #${targetPr} (${mergeBaseSha.slice(0, 7)}..${prHeadSha.slice(0, 7)})`;
+              }
+            } else if (commitRange) {
+              let left;
+              let right;
+              if (commitRange.includes('...')) {
+                const idx = commitRange.indexOf('...');
+                left = commitRange.slice(0, idx);
+                right = commitRange.slice(idx + 3);
+              } else if (commitRange.includes('..')) {
+                const idx = commitRange.indexOf('..');
+                left = commitRange.slice(0, idx);
+                right = commitRange.slice(idx + 2);
+              } else {
+                left = 'master';
+                right = commitRange;
+              }
+
+              if (right) {
+                candidateDir = 'candidate-src';
+                candidateFetch = await resolveRepoSha(right);
+              }
+              if (left && left !== 'none') {
+                baseFetch = await resolveRepoSha(left);
+              }
+              rangeNote = commitRange;
+            } else {
+              rangeNote = process.env.REF_NAME || 'HEAD';
+            }
+          } else {
+            rangeNote = process.env.REF_NAME || 'HEAD';
+          }
+
+          core.setOutput('candidate_dir', candidateDir);
+          core.setOutput('candidate_fetch', candidateFetch);
+          core.setOutput('base_fetch', baseFetch);
+          core.setOutput('range_note', rangeNote);
+          core.info(
+            `Resolved target: ${rangeNote} (candidate_dir=${candidateDir}, base_fetch=${baseFetch || 'none'})`
+          );

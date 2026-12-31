@@ -14,8 +14,13 @@ fn output(tool: &str, args: &[&str]) -> Option<String> {
 pub fn collect() -> Value {
     let release = output("uname", &["-r"]).unwrap_or_default();
     let mut env = json!({
-        "os": {"system": output("uname", &["-s"]), "release": release, "machine": output("uname", &["-m"])},
-        "kernel": release, "cpu_cores": std::thread::available_parallelism().map(|n| n.get()).ok(),
+        "os": {
+            "system": output("uname", &["-s"]),
+            "release": release,
+            "machine": output("uname", &["-m"]),
+        },
+        "kernel": release,
+        "cpu_cores": std::thread::available_parallelism().map(|n| n.get()).ok(),
     });
     if let Ok(info) = fs::read_to_string("/proc/cpuinfo") {
         let fields = info.lines().filter_map(|line| line.split_once(':'));
@@ -75,7 +80,10 @@ pub fn tun() -> Value {
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .filter(|n| *n > 0);
-            interfaces.push(json!({"name":name, "speed_mbps":speed.map(|n|json!(n)).unwrap_or(json!("unknown"))}));
+            interfaces.push(json!({
+                "name": name,
+                "speed_mbps": speed.map(|n| json!(n)).unwrap_or(json!("unknown")),
+            }));
         }
     }
     env["interfaces"] = json!(interfaces);
