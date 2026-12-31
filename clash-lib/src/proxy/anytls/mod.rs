@@ -132,7 +132,11 @@ impl Handler {
         }
     }
 
-    async fn connect_session(&self, s: AnyStream) -> io::Result<Arc<AnytlsSession>> {
+    async fn connect_session(
+        &self,
+        s: AnyStream,
+        network_generation: u64,
+    ) -> io::Result<Arc<AnytlsSession>> {
         let s = if let Some(tls_client) = self.opts.tls.as_ref() {
             tls_client.wrap(s).await?
         } else {
@@ -150,6 +154,7 @@ impl Handler {
             s,
             &self.opts.password,
             self.padding.clone(),
+            network_generation,
         )
         .await
     }
@@ -166,12 +171,31 @@ impl Handler {
                 .open_with_connector(sess, destination, resolver, &DirectConnector)
                 .await;
         }
+        self.pool.observe_resolver(&resolver);
+        let generation = resolver.network_generation();
         let route = Route::from(sess);
         let put_back = || {
             let (pool, route) = (self.pool.clone(), route.clone());
             move |session| pool.put(session, route)
         };
-        while let Some(session) = self.pool.take(&route) {
+        let mut allow_aged = true;
+        while let Some((session, idle_since)) =
+            self.pool.take(&route, generation, allow_aged)
+        {
+            let idle_for = idle_since.elapsed();
+            if idle_for >= pool::IDLE_PING_THRESHOLD {
+                allow_aged = false;
+                if !session.ping(session::HEARTBEAT_TIMEOUT).await {
+                    debug!(
+                        "anytls {} aged idle session ({:?}) failed liveness check",
+                        self.name(),
+                        idle_for
+                    );
+                    session.close();
+                    self.pool.evict_older(&route, idle_since);
+                    continue;
+                }
+            }
             match session.open_stream(destination, put_back()).await {
                 Ok(stream) => return Ok(Connected::new(stream, self)),
                 Err(err) => {
@@ -179,9 +203,10 @@ impl Handler {
                 }
             }
         }
+        let dial_generation = resolver.network_generation();
         let Connected { io, chain, .. } =
             self.dial(sess, resolver, &DirectConnector).await?;
-        let session = self.connect_session(io).await?;
+        let session = self.connect_session(io, dial_generation).await?;
         let stream = session.open_stream(destination, put_back()).await?;
         Ok(Connected::via(stream, self, chain))
     }
@@ -196,9 +221,10 @@ impl Handler {
         resolver: ThreadSafeDNSResolver,
         connector: &dyn RemoteConnector,
     ) -> io::Result<ConnectedStream> {
+        let dial_generation = resolver.network_generation();
         let Connected { io, chain, .. } =
             self.dial(sess, resolver, connector).await?;
-        let session = self.connect_session(io).await?;
+        let session = self.connect_session(io, dial_generation).await?;
         let stream = session.open_stream(destination, drop).await?;
         Ok(Connected::via(stream, self, chain))
     }
@@ -585,7 +611,10 @@ mod tests {
         connection: usize,
         opened: tokio::sync::mpsc::UnboundedSender<(usize, u32)>,
     ) -> io::Result<()> {
-        use framing::{CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYNACK};
+        use framing::{
+            CMD_HEART_REQUEST, CMD_HEART_RESPONSE, CMD_SERVER_SETTINGS,
+            CMD_SETTINGS, CMD_SYNACK,
+        };
 
         tcp.read_exact(&mut [0; 32]).await?;
         let padding = tcp.read_u16().await?;
@@ -595,6 +624,9 @@ mod tests {
             match read_frame(&mut tcp).await? {
                 (CMD_SETTINGS, ..) if version >= 2 => {
                     write_frame(&mut tcp, CMD_SERVER_SETTINGS, 0, b"v=2").await?;
+                }
+                (CMD_HEART_REQUEST, id, _) => {
+                    write_frame(&mut tcp, CMD_HEART_RESPONSE, id, &[]).await?;
                 }
                 (CMD_SYN, id, _) => {
                     let _ = opened.send((connection, id));
@@ -758,6 +790,119 @@ mod tests {
             assert_eq!(opened.recv().await, Some((connection, 0)));
         }
         assert_eq!(handler.pool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn aged_dead_pooled_session_retries_transparently() -> anyhow::Result<()> {
+        use framing::{CMD_FIN, CMD_SERVER_SETTINGS, CMD_SETTINGS, CMD_SYNACK};
+
+        // Connection 0 handles stream 1 and then goes silent (simulating a
+        // NAT/firewall blackhole); connection 1 behaves normally.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for connection in 0usize.. {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let opened = opened_tx.clone();
+                tokio::spawn(async move {
+                    if connection == 0 {
+                        let _ = tcp.read_exact(&mut [0; 32]).await;
+                        if let Ok(padding) = tcp.read_u16().await {
+                            let _ =
+                                tcp.read_exact(&mut vec![0; padding as usize]).await;
+                        }
+                        let mut addressed = 0;
+                        loop {
+                            match read_frame(&mut tcp).await {
+                                Ok((CMD_SETTINGS, ..)) => {
+                                    let _ = write_frame(
+                                        &mut tcp,
+                                        CMD_SERVER_SETTINGS,
+                                        0,
+                                        b"v=2",
+                                    )
+                                    .await;
+                                }
+                                Ok((CMD_SYN, id, _)) => {
+                                    let _ = opened.send((connection, id));
+                                    let _ =
+                                        write_frame(&mut tcp, CMD_SYNACK, id, &[])
+                                            .await;
+                                }
+                                Ok((CMD_PSH, id, _)) if id != addressed => {
+                                    addressed = id;
+                                }
+                                Ok((CMD_PSH, id, data)) => {
+                                    let _ =
+                                        write_frame(&mut tcp, CMD_PSH, id, &data)
+                                            .await;
+                                }
+                                Ok((CMD_FIN, ..)) => {
+                                    // Keep the TCP socket open without reading
+                                    // or replying (half-open blackhole).
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok(_) => {}
+                                Err(_) => break,
+                            }
+                        }
+                    } else {
+                        let _ = serve(tcp, 2, connection, opened).await;
+                    }
+                });
+            }
+        });
+
+        let handler = handler_for(addr);
+        let mut first = open(&handler).await?;
+        echo(&mut first).await?;
+        drop(first);
+        assert_eq!(opened.recv().await, Some((0, 1)));
+        idle_sessions(&handler, 1).await?;
+
+        // Backdate the idle timestamp past IDLE_PING_THRESHOLD without mixing
+        // paused Tokio time with real loopback TCP I/O.
+        handler
+            .pool
+            .age_all(pool::IDLE_PING_THRESHOLD + std::time::Duration::from_secs(1));
+
+        // Next request must detect the silent zombie via heartbeat and
+        // transparently open a fresh connection instead of returning EOF.
+        let mut second = open(&handler).await?;
+        echo(&mut second).await?;
+        assert_eq!(opened.recv().await, Some((1, 1)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn network_change_invalidates_pooled_sessions() -> anyhow::Result<()> {
+        let (addr, mut opened) = echo_server(2).await?;
+        let handler = handler_for(addr);
+        let resolver: ThreadSafeDNSResolver =
+            Arc::new(crate::app::dns::SystemResolver::new(false)?);
+        let sess = Session {
+            destination: SocksAddr::try_from(("1.2.3.4".to_owned(), 80))?,
+            ..Default::default()
+        };
+
+        let mut first = handler.connect_stream(&sess, resolver.clone()).await?.io;
+        echo(&mut first).await?;
+        drop(first);
+        assert_eq!(opened.recv().await, Some((0, 1)));
+        idle_sessions(&handler, 1).await?;
+
+        // Simulate OS interface switch / reset.
+        resolver.reset_connections().await;
+
+        let mut second = handler.connect_stream(&sess, resolver).await?.io;
+        echo(&mut second).await?;
+        let mut events = [opened.recv().await, opened.recv().await];
+        events.sort();
+        assert_eq!(events, [Some((0, 0)), Some((1, 1))]);
+        Ok(())
     }
 
     // ---- datagram framing tests ----

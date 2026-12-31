@@ -1979,6 +1979,48 @@ async fn only_proxies_ask_the_proxy_nameserver() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn reset_connections_propagates_network_generation_to_children()
+-> anyhow::Result<()> {
+    let cwd = tempfile::tempdir()?;
+    let cfg = crate::Config::Str(
+        r#"
+dns:
+  enable: true
+  default-nameserver:
+    - 192.0.2.1
+  proxy-server-nameserver:
+    - 192.0.2.2
+  nameserver:
+    - 192.0.2.3#PROXY
+proxies:
+  - name: PROXY
+    type: direct
+"#
+        .into(),
+    )
+    .try_parse()?;
+    let runtime =
+        crate::create_components(cwd.path().into(), "cache.db", cfg, None).await?;
+    let root = &runtime.dns_resolver;
+    let proxy = root
+        .proxy_server_resolver()
+        .expect("proxy_server_nameserver must populate proxy_resolver");
+    let provider = root
+        .provider_resolver()
+        .expect("proxied main nameserver must populate provider_resolver");
+
+    assert_eq!(root.network_generation(), 0);
+    assert_eq!(proxy.network_generation(), 0);
+    assert_eq!(provider.network_generation(), 0);
+
+    root.reset_connections().await;
+    assert_eq!(root.network_generation(), 1);
+    assert_eq!(proxy.network_generation(), 1);
+    assert_eq!(provider.network_generation(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn rule_sets_select_nameservers_and_skip_fake_ip() {
     use crate::{
         app::remote_content_manager::providers::{

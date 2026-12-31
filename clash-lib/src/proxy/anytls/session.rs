@@ -3,10 +3,12 @@
 use std::{
     collections::HashMap,
     io,
+    pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -14,8 +16,11 @@ use bytes::{BufMut, BytesMut};
 use portable_atomic::AtomicU64;
 use sha2::{Digest, Sha256};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf},
-    sync::Mutex as AsyncMutex,
+    io::{
+        AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf,
+        ReadHalf, WriteHalf,
+    },
+    sync::{Mutex as AsyncMutex, oneshot},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, warn};
@@ -33,11 +38,78 @@ use super::{
 };
 use crate::{proxy::AnyStream, session::SocksAddr};
 
-/// How long a reused session may take to acknowledge a stream.
+/// How long a reused session may take to acknowledge a stream before we probe
+/// whether the tunnel itself is still alive.
 const SYNACK_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a send may go on after the peer has ended its stream, and how long
-/// a stream may hold up the others.
+/// How long an active heartbeat probe (`CMD_HEART_REQUEST`) waits for
+/// `CMD_HEART_RESPONSE`.
+pub(super) const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a send may go on after the peer or local app has ended its stream,
+/// and how long a stream may hold up the others.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Thin wrapper over the app-facing `DuplexStream` that signals `local_closed`
+/// on drop so a blocked upload in `forward()` still enters `STALL_TIMEOUT`
+/// without cancelling the peer-side `done` token (which would skip draining
+/// buffered bytes and `CMD_FIN`).
+struct AppStream {
+    inner: DuplexStream,
+    _closed: DropGuard,
+}
+
+impl std::fmt::Debug for AppStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnytlsAppStream").finish()
+    }
+}
+
+impl AsyncRead for AppStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for AppStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+impl crate::proxy::ProxyStream for AppStream {}
 
 /// The scheme for new sessions. The server may replace it.
 pub(super) struct CurrentPadding(Mutex<Arc<PaddingScheme>>);
@@ -128,6 +200,8 @@ struct Shared {
     name: String,
     writer: AsyncMutex<Writer>,
     streams: Mutex<HashMap<u32, StreamSlot>>,
+    /// Waiters expecting a `CMD_HEART_RESPONSE` from the peer.
+    pongs: Mutex<Vec<oneshot::Sender<()>>>,
     /// From the settings of the peer.
     peer_version: OnceLock<u32>,
     /// A heartbeat reply is waiting to be sent.
@@ -156,6 +230,7 @@ impl Shared {
             name: name.to_owned(),
             writer: AsyncMutex::new(writer),
             streams: Default::default(),
+            pongs: Default::default(),
             peer_version: OnceLock::new(),
             heartbeat: AtomicBool::new(false),
             closed: CancellationToken::new(),
@@ -174,6 +249,7 @@ impl Shared {
         }
         self.closed.cancel();
         self.streams().clear();
+        self.pongs().clear();
     }
 
     fn peer_is_v2(&self) -> bool {
@@ -186,24 +262,80 @@ impl Shared {
         let _ = self.peer_version.set(version.unwrap_or(1));
     }
 
-    /// Adds a stream. Returns the app's end, and what `forward` reads.
+    /// Adds a stream. Returns the app's end, what `forward` reads, the slot,
+    /// and a token cancelled when the app handle is dropped.
     fn add_stream(
         &self,
         id: u32,
-    ) -> (DuplexStream, ReadHalf<DuplexStream>, StreamSlot) {
+    ) -> (
+        AppStream,
+        ReadHalf<DuplexStream>,
+        StreamSlot,
+        CancellationToken,
+    ) {
         let (app, relay) = tokio::io::duplex(duplex_buffer_size());
         let (relay_read, relay_write) = tokio::io::split(relay);
+        let local_closed = CancellationToken::new();
+        let app = AppStream {
+            inner: app,
+            _closed: local_closed.clone().drop_guard(),
+        };
         let slot = StreamSlot {
             app: Arc::new(AsyncMutex::new(relay_write)),
             answered: Default::default(),
             done: self.closed.child_token(),
         };
         self.streams().insert(id, slot.clone());
-        (app, relay_read, slot)
+        (app, relay_read, slot, local_closed)
     }
 
     fn streams(&self) -> MutexGuard<'_, HashMap<u32, StreamSlot>> {
         self.streams.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pongs(&self) -> MutexGuard<'_, Vec<oneshot::Sender<()>>> {
+        self.pongs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn notify_pongs(&self) {
+        for tx in self.pongs().drain(..) {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Sends a `CMD_HEART_REQUEST` and waits up to `limit` for
+    /// `CMD_HEART_RESPONSE`. Does not cancel `self.closed` on lock-wait or read
+    /// timeout so callers (e.g. `ack_timeout`) can re-check stream state before
+    /// closing; mid-write timeouts still close via `Shared::send`'s drop guard.
+    async fn ping(&self, limit: Duration) -> bool {
+        if self.closed.is_cancelled() {
+            return false;
+        }
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pongs = self.pongs();
+            if self.closed.is_cancelled() {
+                return false;
+            }
+            pongs.retain(|s| !s.is_closed());
+            pongs.push(tx);
+        }
+        let Ok(frame) = encode_frame(CMD_HEART_REQUEST, 0, &[]) else {
+            return false;
+        };
+        let deadline = tokio::time::Instant::now() + limit;
+        if !matches!(
+            tokio::time::timeout_at(deadline, self.send(&frame)).await,
+            Ok(Ok(()))
+        ) {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            res = rx => res.is_ok(),
+            _ = self.closed.cancelled() => false,
+            _ = tokio::time::sleep_until(deadline) => false,
+        }
     }
 
     fn end_stream(&self, id: u32) {
@@ -214,15 +346,24 @@ impl Shared {
     }
 
     async fn send(&self, frames: &[u8]) -> io::Result<()> {
-        let write = async { self.writer.lock().await.send(frames).await };
+        let mut writer = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            writer = self.writer.lock() => writer,
+        };
+        // Once writing begins, cancellation (e.g. `select!` drop or `timeout`)
+        // or an I/O error may leave a partial frame on the wire, so cancel
+        // `self.closed` automatically unless `writer.send` completes cleanly.
+        let guard = self.closed.clone().drop_guard();
         let result = tokio::select! {
             biased;
             _ = self.closed.cancelled() => Err(io::ErrorKind::BrokenPipe.into()),
-            result = write => result,
+            result = writer.send(frames) => result,
         };
-        if result.is_err() {
-            // Part of a frame may be on the wire.
-            self.closed.cancel();
+        if result.is_ok() {
+            guard.disarm();
         }
         result
     }
@@ -237,17 +378,21 @@ impl Shared {
     }
 
     /// Sends for a stream. Closes the session if this is still stuck long
-    /// after the stream's end.
+    /// after the peer or local app ended the stream.
     async fn send_for(
         &self,
         done: &CancellationToken,
+        local_closed: &CancellationToken,
         frames: &[u8],
     ) -> io::Result<()> {
         tokio::select! {
             biased;
             result = self.send(frames) => result,
             _ = async {
-                done.cancelled().await;
+                tokio::select! {
+                    _ = done.cancelled() => {}
+                    _ = local_closed.cancelled() => {}
+                }
                 tokio::time::sleep(STALL_TIMEOUT).await;
             } => {
                 self.closed.cancel();
@@ -315,6 +460,7 @@ impl Shared {
                 );
                 self.end_stream(id);
             }
+            CMD_HEART_RESPONSE => self.notify_pongs(),
             CMD_SERVER_SETTINGS => {
                 self.set_peer_version(&String::from_utf8_lossy(data));
             }
@@ -364,10 +510,12 @@ impl Shared {
                 return Ok(false);
             }
             CMD_SYN if !self.streams().contains_key(&id) => {
-                let (app, relay_read, slot) = self.add_stream(id);
+                let (app, relay_read, slot, local_closed) = self.add_stream(id);
                 let shared = self.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = shared.serve_stream(id, relay_read, slot).await
+                    if let Err(err) = shared
+                        .serve_stream(id, relay_read, slot, local_closed)
+                        .await
                     {
                         debug!("anytls {} stream {id}: {err}", shared.name);
                     }
@@ -385,13 +533,14 @@ impl Shared {
         id: u32,
         relay_read: ReadHalf<DuplexStream>,
         slot: StreamSlot,
+        local_closed: CancellationToken,
     ) -> io::Result<()> {
         if self.peer_is_v2() {
             // The outcome of the dial is not known here.
             self.send_within(STALL_TIMEOUT, &encode_frame(CMD_SYNACK, id, &[])?)
                 .await?;
         }
-        self.forward(id, relay_read, slot.done).await
+        self.forward(id, relay_read, slot.done, local_closed).await
     }
 
     /// Waits for the app, as the protocol has no flow control per stream. Ends
@@ -435,6 +584,7 @@ impl Shared {
         id: u32,
         mut app: ReadHalf<DuplexStream>,
         done: CancellationToken,
+        local_closed: CancellationToken,
     ) -> io::Result<()> {
         // The header goes in front of the payload, to avoid a copy.
         let mut buf = vec![0u8; FRAME_HEADER_LEN + relay_buffer_size()];
@@ -445,11 +595,14 @@ impl Shared {
                 result = app.read(&mut buf[FRAME_HEADER_LEN..]) => result?,
             };
             if n == 0 {
-                return self.send_for(&done, &encode_frame(CMD_FIN, id, &[])?).await;
+                return self
+                    .send_for(&done, &local_closed, &encode_frame(CMD_FIN, id, &[])?)
+                    .await;
             }
             // n <= relay_buffer_size() <= u16::MAX
             put_frame_header(&mut &mut buf[..], CMD_PSH, id, n as u16);
-            self.send_for(&done, &buf[..FRAME_HEADER_LEN + n]).await?;
+            self.send_for(&done, &local_closed, &buf[..FRAME_HEADER_LEN + n])
+                .await?;
         }
     }
 }
@@ -478,6 +631,8 @@ pub(super) struct Session {
     shared: Arc<Shared>,
     /// Grows with each session, so the pool can tell the newest.
     pub(super) seq: u64,
+    /// Network generation when this session was established.
+    pub(super) network_generation: u64,
     next_stream: AtomicU32,
     _close: DropGuard,
 }
@@ -489,6 +644,7 @@ impl Session {
         mut stream: AnyStream,
         password: &str,
         current_padding: Arc<CurrentPadding>,
+        network_generation: u64,
     ) -> io::Result<Arc<Self>> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -498,8 +654,12 @@ impl Session {
         let padding0 = padding.auth_padding();
         auth.put_u16(padding0);
         auth.put_bytes(0, padding0 as usize);
-        stream.write_all(&auth).await?;
-        stream.flush().await?;
+        tokio::time::timeout(SYNACK_TIMEOUT, async {
+            stream.write_all(&auth).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
 
         let (read, io) = tokio::io::split(stream);
         let writer = Writer {
@@ -517,6 +677,7 @@ impl Session {
         Ok(Arc::new(Self {
             shared,
             seq: SEQ.fetch_add(1, Ordering::Relaxed),
+            network_generation,
             next_stream: AtomicU32::new(1),
             _close: closed.drop_guard(),
         }))
@@ -524,6 +685,15 @@ impl Session {
 
     pub(super) fn is_closed(&self) -> bool {
         self.shared.closed.is_cancelled()
+    }
+
+    pub(super) fn close(&self) {
+        self.shared.closed.cancel();
+    }
+
+    /// Verifies that the server still answers heartbeats within `limit`.
+    pub(super) async fn ping(&self, limit: Duration) -> bool {
+        self.shared.ping(limit).await
     }
 
     /// Version 1 servers cannot acknowledge a stream, so a dead session would
@@ -541,7 +711,7 @@ impl Session {
     ) -> io::Result<AnyStream> {
         let shared = self.shared.clone();
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
-        let (app, relay_read, slot) = shared.add_stream(id);
+        let (app, relay_read, slot, local_closed) = shared.add_stream(id);
         let StreamSlot { answered, done, .. } = slot;
 
         let mut frames = BytesMut::new();
@@ -564,17 +734,29 @@ impl Session {
         shared.send_within(SYNACK_TIMEOUT, &frames).await?;
 
         tokio::spawn(async move {
+            // If `CMD_SYNACK` has not arrived after `SYNACK_TIMEOUT`, probe the
+            // proxy tunnel with `CMD_HEART_REQUEST` instead of blindly killing
+            // the session: a slow origin dial should not tear down a healthy
+            // tunnel.
             let ack_timeout = async {
                 if expect_ack {
-                    tokio::time::sleep(SYNACK_TIMEOUT).await;
-                    if !answered.load(Ordering::Relaxed) {
-                        return;
+                    loop {
+                        tokio::time::sleep(SYNACK_TIMEOUT).await;
+                        if answered.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !shared.ping(HEARTBEAT_TIMEOUT).await {
+                            if !answered.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            break;
+                        }
                     }
                 }
                 std::future::pending().await
             };
             tokio::select! {
-                result = shared.forward(id, relay_read, done) => {
+                result = shared.forward(id, relay_read, done, local_closed) => {
                     if let Err(err) = result {
                         debug!("anytls {} stream {id}: {err}", shared.name);
                     }
@@ -617,7 +799,7 @@ pub(super) mod tests {
     ) -> io::Result<(Arc<Session>, DuplexStream)> {
         let (client, server) = duplex(1 << 20);
         let session =
-            Session::connect("test", Box::new(client), "secret", padding.clone())
+            Session::connect("test", Box::new(client), "secret", padding.clone(), 0)
                 .await?;
         Ok((session, server))
     }
@@ -630,17 +812,31 @@ pub(super) mod tests {
         Arc::new(padding)
     }
 
-    /// A session with a version 2 server, and the server's end after the
-    /// authentication.
-    pub(in super::super) async fn connected()
-    -> io::Result<(Arc<Session>, DuplexStream)> {
-        let (session, mut server) = connect_with(&no_padding()).await?;
+    pub(in super::super) async fn connected_with_generation(
+        generation: u64,
+    ) -> io::Result<(Arc<Session>, DuplexStream)> {
+        let (client, mut server) = duplex(1 << 20);
+        let session = Session::connect(
+            "test",
+            Box::new(client),
+            "secret",
+            no_padding(),
+            generation,
+        )
+        .await?;
         server.read_exact(&mut [0; 34]).await?;
         write_frame(&mut server, CMD_SERVER_SETTINGS, 0, b"v=2").await?;
         while !session.is_reusable() {
             tokio::task::yield_now().await;
         }
         Ok((session, server))
+    }
+
+    /// A session with a version 2 server, and the server's end after the
+    /// authentication.
+    pub(in super::super) async fn connected()
+    -> io::Result<(Arc<Session>, DuplexStream)> {
+        connected_with_generation(0).await
     }
 
     /// The next frame that is not padding.
@@ -823,7 +1019,7 @@ pub(super) mod tests {
     async fn opening_a_stream_does_not_wait_forever() -> anyhow::Result<()> {
         let (client, _server) = duplex(40);
         let session =
-            Session::connect("test", Box::new(client), "secret", no_padding())
+            Session::connect("test", Box::new(client), "secret", no_padding(), 0)
                 .await?;
         // The buffer has no room for the frames, and nobody reads it.
         let opened = session.clone().open_stream(&destination()?, drop).await;
@@ -837,7 +1033,7 @@ pub(super) mod tests {
     {
         let (client, mut server) = duplex(256);
         let session =
-            Session::connect("test", Box::new(client), "secret", no_padding())
+            Session::connect("test", Box::new(client), "secret", no_padding(), 0)
                 .await?;
         let mut stream = session.clone().open_stream(&destination()?, drop).await?;
         // More than the connection holds, and nobody reads it.
@@ -853,7 +1049,7 @@ pub(super) mod tests {
     async fn heartbeat_replies_do_not_pile_up() -> anyhow::Result<()> {
         let (client, mut server) = duplex(64);
         let _session =
-            Session::connect("test", Box::new(client), "secret", no_padding())
+            Session::connect("test", Box::new(client), "secret", no_padding(), 0)
                 .await?;
         for _ in 0..100 {
             write_frame(&mut server, CMD_HEART_REQUEST, 0, &[]).await?;
@@ -943,7 +1139,7 @@ pub(super) mod tests {
     async fn our_client_reuses_a_session_with_our_server() -> anyhow::Result<()> {
         let (client, mut server) = duplex(1 << 20);
         let session =
-            Session::connect("test", Box::new(client), "secret", no_padding())
+            Session::connect("test", Box::new(client), "secret", no_padding(), 0)
                 .await?;
         server.read_exact(&mut [0; 34]).await?;
         let mut wire = echo_server();
@@ -1059,6 +1255,127 @@ pub(super) mod tests {
         write_frame(&mut client, CMD_SYN, 1, &[]).await?;
         write_frame(&mut client, CMD_PSH, 1, &data).await?;
         assert_eq!(read_frame(&mut client).await?, (CMD_PSH, 1, b"hi".to_vec()));
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_origin_dial_survives_when_heartbeat_replies() -> anyhow::Result<()>
+    {
+        let (session, mut server) = connected().await?;
+        let (first, _) = open(&session, &mut server).await?;
+        drop(first);
+        assert_eq!(next_frame(&mut server).await?, (CMD_FIN, 1, vec![]));
+
+        // Open a reused stream whose origin takes > SYNACK_TIMEOUT to dial,
+        // while the proxy tunnel itself replies to heartbeats.
+        let (mut slow, id) = open(&session, &mut server).await?;
+        tokio::time::sleep(SYNACK_TIMEOUT + Duration::from_millis(100)).await;
+        assert_eq!(
+            next_frame(&mut server).await?,
+            (CMD_HEART_REQUEST, 0, vec![])
+        );
+        write_frame(&mut server, CMD_HEART_RESPONSE, 0, &[]).await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(
+            !session.is_closed(),
+            "healthy tunnel must not be killed by a slow origin dial"
+        );
+
+        // Origin finally connects and responds.
+        write_frame(&mut server, CMD_SYNACK, id, &[]).await?;
+        write_frame(&mut server, CMD_PSH, id, b"late-ok").await?;
+        let mut buf = [0u8; 7];
+        slow.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"late-ok");
+        assert!(!session.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_app_escapes_blackholed_upload_after_stall_timeout()
+    -> anyhow::Result<()> {
+        let (client, _server) = duplex(256);
+        let session =
+            Session::connect("test", Box::new(client), "secret", no_padding(), 0)
+                .await?;
+        let mut stream = session.clone().open_stream(&destination()?, drop).await?;
+        // Fill the underlying transport so `forward` blocks inside `send_for`.
+        stream.write_all(&[0u8; 1024]).await?;
+        tokio::task::yield_now().await;
+        // Dropping the app handle must trigger `STALL_TIMEOUT` even when no
+        // remote `CMD_FIN` arrives over the blackholed link.
+        drop(stream);
+        tokio::time::timeout(STALL_TIMEOUT * 2, session.closed()).await?;
+        assert!(session.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auth_write_times_out_when_transport_is_stalled() -> anyhow::Result<()> {
+        // Buffer smaller than 32-byte password digest + 2-byte padding length.
+        let (client, _server) = duplex(16);
+        let err =
+            Session::connect("test", Box::new(client), "secret", no_padding(), 0)
+                .await
+                .err()
+                .expect("stalled auth write must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ping_succeeds_on_heart_response_and_fails_on_silent_peer()
+    -> anyhow::Result<()> {
+        let (session, mut server) = connected().await?;
+        let ping = session.ping(HEARTBEAT_TIMEOUT);
+        let respond = async {
+            assert_eq!(
+                next_frame(&mut server).await?,
+                (CMD_HEART_REQUEST, 0, vec![])
+            );
+            write_frame(&mut server, CMD_HEART_RESPONSE, 0, &[]).await?;
+            io::Result::Ok(())
+        };
+        let (alive, res) = tokio::join!(ping, respond);
+        res?;
+        assert!(alive);
+
+        // Silent peer fails within HEARTBEAT_TIMEOUT.
+        assert!(!session.ping(HEARTBEAT_TIMEOUT).await);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_mid_write_send_closes_session() -> anyhow::Result<()> {
+        // Room for 34-byte auth + 10 bytes of a frame, so a 64-byte send writes
+        // partial bytes and suspends mid-write.
+        let (client, mut server) = duplex(44);
+        let session =
+            Session::connect("test", Box::new(client), "secret", no_padding(), 0)
+                .await?;
+        let payload = encode_frame(CMD_PSH, 1, &[b'a'; 64])?;
+        {
+            let mut send = std::pin::pin!(session.shared.send(&payload));
+            assert!(futures::poll!(&mut send).is_pending());
+        }
+        // Dropping `send` mid-write must immediately close the session so a
+        // partially written frame can never be reused.
+        assert!(session.is_closed());
+        let mut drained = [0u8; 34];
+        server.read_exact(&mut drained).await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_writer_ping_timeout_does_not_close_session() -> anyhow::Result<()>
+    {
+        let (session, _server) = connected().await?;
+        let writer_guard = session.shared.writer.lock().await;
+        // Waiting on a busy writer must return `false` without cancelling the
+        // session (0 bytes written).
+        assert!(!session.ping(HEARTBEAT_TIMEOUT).await);
+        assert!(!session.is_closed());
+        drop(writer_guard);
         Ok(())
     }
 }

@@ -50,6 +50,7 @@ impl EnhancedResolver {
             events: None,
             pending_lookups: Default::default(),
             ipv6: Default::default(),
+            network_generation: Default::default(),
             hosts: None,
             main,
             fallback: None,
@@ -119,9 +120,11 @@ impl EnhancedResolver {
         let main_uses_proxy = uses_proxy(&cfg);
         let hosts = cfg.hosts.map(Arc::new);
         let weak_outbounds = Arc::downgrade(outbounds);
+        let network_generation = Arc::new(portable_atomic::AtomicU64::new(0));
 
         let default_resolver = Arc::new(Self {
             hosts: hosts.clone(),
+            network_generation: network_generation.clone(),
             ..Self::with_main(
                 make_clients(
                     direct(cfg.default_nameserver.clone()),
@@ -168,6 +171,7 @@ impl EnhancedResolver {
         let proxy_resolver = (!proxy_clients.is_empty()).then(|| {
             Arc::new(Self {
                 ipv6: ipv6.clone(),
+                network_generation: network_generation.clone(),
                 hosts: hosts.clone(),
                 lru_cache: Some(std::sync::RwLock::new(ResponseCacheState::new(
                     1024,
@@ -179,6 +183,7 @@ impl EnhancedResolver {
         // For nameservers that dial through a proxy, whose server has a name.
         let nameserver_resolver = Arc::new(Self {
             hosts: hosts.clone(),
+            network_generation: network_generation.clone(),
             proxy_resolver: proxy_resolver.clone(),
             ..Self::with_main(default_resolver.main.clone())
         });
@@ -246,6 +251,7 @@ impl EnhancedResolver {
             .then(|| {
                 Arc::new(Self {
                     ipv6: ipv6.clone(),
+                    network_generation: network_generation.clone(),
                     hosts: hosts.clone(),
                     lru_cache: Some(std::sync::RwLock::new(
                         ResponseCacheState::new(1024),
@@ -285,6 +291,7 @@ impl EnhancedResolver {
             events,
             pending_lookups: Default::default(),
             ipv6,
+            network_generation,
             main,
             hosts,
             fallback,

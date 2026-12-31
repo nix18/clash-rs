@@ -1,10 +1,11 @@
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
     app::dns::{ClashResolver, DnsError, ResolverKind, parse_ip_literal},
     common::singleflight::SingleFlight,
 };
 use async_trait::async_trait;
+use portable_atomic::AtomicU64;
 use rand::seq::IteratorRandom;
 use std::{net::IpAddr, sync::Arc};
 use tracing::{debug, warn};
@@ -13,6 +14,7 @@ type LookupResult = Result<Arc<[IpAddr]>, DnsError>;
 
 pub struct SystemResolver {
     ipv6: AtomicBool,
+    network_generation: AtomicU64,
     /// Concurrent lookups of a host share one getaddrinfo call.
     lookups: SingleFlight<String, LookupResult>,
 }
@@ -24,6 +26,7 @@ impl SystemResolver {
         debug!("creating system resolver with ipv6={}", ipv6);
         Ok(Self {
             ipv6: AtomicBool::new(ipv6),
+            network_generation: AtomicU64::new(0),
             lookups: Default::default(),
         })
     }
@@ -164,6 +167,14 @@ impl ClashResolver for SystemResolver {
 
     async fn reverse_lookup(&self, _: std::net::IpAddr) -> Option<String> {
         None
+    }
+
+    async fn reset_connections(&self) {
+        self.network_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn network_generation(&self) -> u64 {
+        self.network_generation.load(Ordering::Acquire)
     }
 }
 

@@ -265,6 +265,13 @@ pub trait ClashResolver: Sync + Send {
     /// Drop established upstream connections, e.g. after the network changed.
     async fn reset_connections(&self) {}
 
+    /// Monotonically increasing counter bumped on network changes
+    /// (`reset_connections`). Connection pools use it to discard idle sockets
+    /// opened before an interface rebind or reset.
+    fn network_generation(&self) -> u64 {
+        0
+    }
+
     /// Clear all fake-ip mappings. Default no-op for resolvers without fake-ip.
     async fn flush_fakeip(&self) {}
 }

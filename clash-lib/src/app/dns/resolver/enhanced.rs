@@ -104,6 +104,8 @@ pub struct EnhancedResolver {
     stats: ResolverCounters,
     events: Option<crate::app::events::EventPublisher>,
     ipv6: Arc<AtomicBool>,
+    /// Shared with child resolvers so pooled outbounds observe network resets.
+    network_generation: Arc<portable_atomic::AtomicU64>,
     /// Shared with `proxy_resolver`
     hosts: Option<Arc<trie::StringTrie<HostValue>>>,
     main: Vec<ThreadSafeDNSClient>,
@@ -836,7 +838,16 @@ impl ClashResolver for EnhancedResolver {
     /// - reverse_lookup_cache: cleared immediately (Arc<RwLock<LruCache>>)
     /// - lru_cache: ResponseCache replaced with a clean instance.
     async fn reset_connections(&self) {
+        // Bump generation before awaiting client resets so idle session pools
+        // immediately stop handing out pre-switch sockets.
+        self.network_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         futures::future::join_all(self.clients().iter().map(|c| c.reset())).await;
+    }
+
+    fn network_generation(&self) -> u64 {
+        self.network_generation
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     async fn clear_cache(&self) {
