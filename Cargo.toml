@@ -10,6 +10,11 @@ members = [
     "oxi-tun",
 ]
 
+exclude = [
+    "patches/wind-quinn-proto",
+    "patches/wind-tuic",
+]
+
 
 [workspace.package]
 version = "0.14.1"
@@ -55,6 +60,10 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.quinn]
 opt-level = 3
+[profile.release.package.wind-quinn-proto]
+opt-level = 3
+[profile.release.package.wind-quinn]
+opt-level = 3
 [profile.release.package.tokio-tungstenite]
 opt-level = 3
 [profile.release.package.tungstenite]
@@ -86,4 +95,7 @@ rustls = { git = "https://github.com/oxi-proxy/rustls.git", branch = "watfaq/0.2
 tokio-rustls = { git = "https://github.com/oxi-proxy/tokio-rustls.git", branch = "watfaq/0.26.4" }
 # Until https://github.com/yaml/libyaml-rs/pull/1 is released.
 libyaml-rs = { git = "https://github.com/oxi-proxy/libyaml-rs.git", branch = "flow-plain-scalar-colon" }
+# Fork QUIC BBRv3 preset & adaptive reordering threshold support for TUIC.
+wind-quinn-proto = { path = "patches/wind-quinn-proto" }
+wind-tuic = { path = "patches/wind-tuic" }
 

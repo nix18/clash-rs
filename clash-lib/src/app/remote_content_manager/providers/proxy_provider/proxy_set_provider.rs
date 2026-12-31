@@ -51,6 +51,7 @@ impl ProxySetProvider {
     /// such paths unresolved, as tests do. The parameter remains in the
     /// signature when the `tailscale` feature is disabled so that call sites
     /// stay feature-independent.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         name: String,
         interval: Duration,
@@ -59,6 +60,7 @@ impl ProxySetProvider {
         registry: Option<OutboundHandlerRegistry>,
         cwd: Option<std::path::PathBuf>,
         plugins: Plugins,
+        default_quic_cc: Option<crate::proxy::quic_cc::QuicCongestionProfile>,
     ) -> Self {
         let hc = Arc::new(hc);
 
@@ -158,6 +160,10 @@ impl ProxySetProvider {
                             if let Some(root) = policy {
                                 root.outbound(&mut x)?;
                             }
+                            crate::proxy::quic_cc::apply_default_profile_to_protocol(
+                                &mut x,
+                                default_quic_cc,
+                            );
                             #[cfg(feature = "naive")]
                             if let OutboundProxyProtocol::Naive(config) = &x {
                                 config.validate_provider_options()?;
@@ -326,6 +332,7 @@ mod tests {
             None,
             Some(dir.path().into()),
             Default::default(),
+            None,
         );
 
         let proxies = provider.fetcher.initial().await.unwrap();
@@ -387,6 +394,7 @@ mod tests {
                 None,
                 None,
                 Default::default(),
+                None,
             );
             let loaded = provider.fetcher.initial().await.ok().map(|proxies| {
                 proxies
@@ -447,6 +455,7 @@ proxies:
             None,
             None,
             Default::default(),
+            None,
         );
 
         assert_eq!(provider.proxies().await.len(), 0);

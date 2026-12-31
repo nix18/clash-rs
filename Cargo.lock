@@ -12819,8 +12819,6 @@ dependencies = [
 [[package]]
 name = "wind-quinn-proto"
 version = "0.1.0-0ebaf7e.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fd0770e5d9559d01c811b99188d76761c2af518a685b46b02e3d7f400f7c041"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -12881,8 +12879,6 @@ dependencies = [
 [[package]]
 name = "wind-tuic"
 version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4fadcc52f68980296be9dde0e5d8d7b9d2edc043def7f3b30736c8af64a0cf0"
 dependencies = [
  "arc-swap",
  "async-trait",

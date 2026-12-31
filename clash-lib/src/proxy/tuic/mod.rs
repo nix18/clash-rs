@@ -14,8 +14,8 @@ use std::{io, sync::Arc, time::Duration};
 use wind_core::AppContext;
 use wind_quinn::VarInt;
 use wind_tuic::quinn::outbound::{
-    CryptoWrapper, PeerResolver, ReconnectConfig, SocketWrapper, TuicOutbound,
-    TuicOutboundOpts, UdpSocketFactory,
+    CryptoWrapper, PeerResolver, QuinnTransportOptions, ReconnectConfig,
+    SocketWrapper, TuicOutbound, TuicOutboundOpts, UdpSocketFactory,
 };
 
 use uuid::Uuid;
@@ -300,9 +300,22 @@ impl Handler {
             crypto_wrapper: Some(crypto_wrapper),
         };
 
+        let loss_tuning = opts.congestion_controller.transport_loss_tuning();
+        let quinn_transport = QuinnTransportOptions {
+            congestion_controller_factory: opts
+                .congestion_controller
+                .build_wind_controller_factory(),
+            packet_threshold: loss_tuning.packet_threshold,
+            time_threshold: loss_tuning.time_threshold,
+            adaptive_packet_threshold: loss_tuning
+                .adaptive_packet_threshold
+                .then_some(true),
+            ..Default::default()
+        };
+
         let outbound = tokio::time::timeout(
             opts.request_timeout,
-            TuicOutbound::new(ctx, wind_opts),
+            TuicOutbound::new_with_transport(ctx, wind_opts, quinn_transport),
         )
         .await
         .map_err(|_| ProxyError::Timeout("TUIC connect"))?
@@ -469,7 +482,7 @@ mod tests {
             reduce_rtt: false,
             request_timeout: Duration::from_millis(4000),
             idle_timeout: Duration::from_millis(4000),
-            congestion_controller: CongestionControl::Bbr,
+            congestion_controller: CongestionControl::default(),
             max_udp_relay_packet_size: 1500,
             max_open_stream: VarInt::from_u64(32)?,
             ip: Some(ip.to_owned()),

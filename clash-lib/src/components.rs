@@ -401,6 +401,13 @@ pub(crate) async fn create_components(
     );
     // An error from here on ends the background tasks that already run.
     let stop_on_error = proxy_health.shutdown_token().clone().drop_guard();
+    let default_quic_cc = config
+        .experimental
+        .as_ref()
+        .and_then(|e| e.quic_congestion_controller.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(proxy::quic_cc::QuicCongestionProfile::parse_strict);
     let outbound_manager = Arc::new(
         OutboundManager::new(OutboundManagerOptions {
             plain_outbounds,
@@ -413,6 +420,7 @@ pub(crate) async fn create_components(
             proxy_health,
             outbound_registry,
             plugins,
+            default_quic_cc,
         })
         .await?,
     );

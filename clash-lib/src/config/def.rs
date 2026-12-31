@@ -996,6 +996,11 @@ pub struct Experimental {
     pub connection_diagnostics_retention_secs: Option<u64>,
     #[serde(default)]
     pub ignore_resolve_fail: bool,
+    /// Optional default QUIC congestion control profile applied to TUIC and
+    /// Hysteria2 (non-Brutal fallback) proxies whose per-proxy setting is
+    /// omitted or generic `bbr` (`bbr3`, `bbr3-adaptive`, `bbr3-low-latency`,
+    /// `bbr3-high-hop`, `bbr1`, `cubic`, `new_reno`).
+    pub quic_congestion_controller: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

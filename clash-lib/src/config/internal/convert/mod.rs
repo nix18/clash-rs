@@ -101,6 +101,21 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
     let mut tun = tun::convert(c.tun.take(), c.ipv6, &dns)?;
     tun.tcp_buffer_size =
         c.experimental.as_ref().and_then(|e| e.tun_tcp_buffer_size);
+    let global_quic_cc = c
+        .experimental
+        .as_ref()
+        .and_then(|e| e.quic_congestion_controller.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            let parsed = crate::proxy::quic_cc::QuicCongestionProfile::parse_strict(s);
+            if parsed.is_none() {
+                warn!(
+                    "ignoring unknown experimental.quic-congestion-controller '{s}'"
+                );
+            }
+            parsed
+        });
     dns.reserve_tun_addresses(&tun)?;
     config::Config {
         general: general::convert(&c)?,
@@ -152,7 +167,11 @@ pub(super) fn convert(mut c: def::Config) -> Result<config::Config, crate::Error
                     )),
                 ),
             ]),
-            |mut rv, protocol| {
+            |mut rv, mut protocol| {
+                crate::proxy::quic_cc::apply_default_profile_to_protocol(
+                    &mut protocol,
+                    global_quic_cc,
+                );
                 let name = protocol.name().to_string();
                 if rv.contains_key(name.as_str()) {
                     return Err(Error::InvalidConfig(format!(
@@ -187,5 +206,52 @@ impl TryFrom<HashMap<String, Value>> for OutboundGroupProtocol {
             .to_owned();
         OutboundGroupProtocol::deserialize(MapDeserializer::new(mapping.into_iter()))
             .map_err(map_serde_error(name))
+    }
+}
+
+#[cfg(test)]
+mod quic_cc_tests {
+    use crate::{
+        Config,
+        config::{internal::proxy::OutboundProxy, proxy::OutboundProxyProtocol},
+    };
+
+    #[test]
+    fn experimental_quic_congestion_controller_applies_only_to_generic_or_unset_proxies()
+    {
+        let yaml = r#"
+experimental:
+  quic-congestion-controller: bbr3-adaptive
+proxies:
+  - name: hy2-unset
+    type: hysteria2
+    server: 1.1.1.1
+    port: 443
+    password: secret
+  - name: hy2-bbr
+    type: hysteria2
+    server: 1.1.1.2
+    port: 443
+    password: secret
+    congestion-controller: bbr
+  - name: hy2-explicit
+    type: hysteria2
+    server: 1.1.1.3
+    port: 443
+    password: secret
+    congestion-controller: bbr3-low-latency
+"#;
+        let cfg = Config::Str(yaml.to_owned()).try_parse().unwrap();
+
+        let cc_of = |name: &str| match cfg.proxies.get(name).unwrap() {
+            OutboundProxy::ProxyServer(OutboundProxyProtocol::Hysteria2(h)) => {
+                h.congestion_controller.clone()
+            }
+            _ => panic!("expected hysteria2 proxy {name}"),
+        };
+
+        assert_eq!(cc_of("hy2-unset").as_deref(), Some("bbr3-adaptive"));
+        assert_eq!(cc_of("hy2-bbr").as_deref(), Some("bbr3-adaptive"));
+        assert_eq!(cc_of("hy2-explicit").as_deref(), Some("bbr3-low-latency"));
     }
 }

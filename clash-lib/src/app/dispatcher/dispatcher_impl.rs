@@ -2159,6 +2159,7 @@ mod tests {
             proxy_health: ProxyHealth::for_test(resolver.clone()),
             outbound_registry: Default::default(),
             plugins: Default::default(),
+            default_quic_cc: None,
         })
         .await?;
         let router = Router::new(
@@ -2382,6 +2383,7 @@ mod tests {
             proxy_health: ProxyHealth::for_test(resolver.clone()),
             outbound_registry: Default::default(),
             plugins: Default::default(),
+            default_quic_cc: None,
         })
         .await?;
         let a = UdpSocket::bind("127.0.0.1:0").await?;

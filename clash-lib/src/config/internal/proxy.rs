@@ -771,6 +771,11 @@ pub struct OutboundHysteria2 {
     pub disable_mtu_discovery: Option<bool>,
     /// bbr congestion control window
     pub cwnd: Option<u64>,
+    /// Optional congestion controller preset used when Brutal bandwidth is not
+    /// negotiated (default: `bbr3`; supports `bbr3`, `bbr3-adaptive`,
+    /// `bbr3-low-latency`, `bbr3-high-hop`, `bbr1`, `cubic`, `new_reno`).
+    #[serde(alias = "congestion-control")]
+    pub congestion_controller: Option<String>,
     /// File path or inline PEM client certificate for mTLS.
     /// Must be set together with `tls-key`.
     pub tls_cert: Option<String>,

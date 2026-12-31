@@ -66,6 +66,8 @@ pub(crate) struct OutboundManagerOptions {
     /// Filled with every outbound and group once they are loaded.
     pub outbound_registry: OutboundHandlerRegistry,
     pub plugins: Plugins,
+    /// Optional default QUIC congestion control profile for `proxy-providers`.
+    pub default_quic_cc: Option<crate::proxy::quic_cc::QuicCongestionProfile>,
 }
 
 static DEFAULT_LATENCY_TEST_URL: &str = "http://www.gstatic.com/generate_204";
@@ -130,6 +132,7 @@ impl OutboundManager {
             proxy_health,
             outbound_registry,
             plugins,
+            default_quic_cc,
         }: OutboundManagerOptions,
     ) -> Result<Self, Error> {
         // Build all handlers in a plain HashMap during initialization.
@@ -170,7 +173,13 @@ impl OutboundManager {
 
         debug!("initializing proxy providers");
         let after_groups = m
-            .load_proxy_providers(cwd, proxy_providers, dns_resolver, plugins)
+            .load_proxy_providers(
+                cwd,
+                proxy_providers,
+                dns_resolver,
+                plugins,
+                default_quic_cc,
+            )
             .await?;
 
         debug!("initializing handlers");
@@ -619,6 +628,7 @@ impl OutboundManager {
         proxy_providers: HashMap<String, OutboundProxyProviderDef>,
         resolver: ThreadSafeDNSResolver,
         plugins: Plugins,
+        default_quic_cc: Option<crate::proxy::quic_cc::QuicCongestionProfile>,
     ) -> Result<Vec<ArcProxyProvider>, Error> {
         let proxy_health = &self.proxy_health;
         let provider_registry = &mut self.proxy_providers;
@@ -638,6 +648,7 @@ impl OutboundManager {
                     Some(registry.clone()),
                     Some(provider_cwd.clone()),
                     plugins.clone(),
+                    default_quic_cc,
                 ))
             };
 
@@ -786,6 +797,7 @@ mod tests {
             proxy_health: ProxyHealth::for_test(Arc::new(MockClashResolver::new())),
             outbound_registry: Default::default(),
             plugins: Default::default(),
+            default_quic_cc: None,
         }
     }
 

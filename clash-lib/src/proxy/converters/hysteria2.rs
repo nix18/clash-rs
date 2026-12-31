@@ -3,7 +3,10 @@ use crate::{
         internal::proxy::{Hysteria2Obfs, OutboundHysteria2},
         utils::warn,
     },
-    proxy::hysteria2::{self, Handler, HystOption, SalamanderObfs},
+    proxy::{
+        hysteria2::{self, Handler, HystOption, SalamanderObfs},
+        quic_cc::QuicCongestionProfile,
+    },
     session::SocksAddr,
 };
 use std::{
@@ -160,6 +163,11 @@ impl TryFrom<OutboundHysteria2> for Handler {
             up_down: (value.up.map(|x| x.0), value.down.map(|x| x.0)),
             udp_mtu: value.udp_mtu,
             disable_mtu_discovery: value.disable_mtu_discovery.unwrap_or(false),
+            congestion_controller: value
+                .congestion_controller
+                .as_deref()
+                .map(QuicCongestionProfile::from_str_lossy)
+                .unwrap_or_default(),
             tls_cert: value.tls_cert,
             tls_key: value.tls_key,
         };

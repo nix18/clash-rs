@@ -3,19 +3,29 @@ use std::{
     time::Instant,
 };
 
-use quinn_proto::congestion::{Bbr, BbrConfig, Controller, ControllerFactory};
+use quinn_proto::congestion::{Controller, ControllerFactory};
 
-#[allow(dead_code)]
-pub struct DynCongestion;
+use crate::proxy::quic_cc::QuicCongestionProfile;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DynCongestion {
+    profile: QuicCongestionProfile,
+}
+
+impl DynCongestion {
+    pub fn new(profile: QuicCongestionProfile) -> Self {
+        Self { profile }
+    }
+}
 
 impl ControllerFactory for DynCongestion {
     fn build(
         self: Arc<Self>,
-        _now: Instant,
+        now: Instant,
         current_mtu: u16,
     ) -> Box<dyn Controller> {
-        let bbr = Bbr::new(Arc::new(BbrConfig::default()), current_mtu);
-        Box::new(DynController(Arc::new(RwLock::new(Box::new(bbr)))))
+        let controller = self.profile.build_quinn011_controller(now, current_mtu);
+        Box::new(DynController(Arc::new(RwLock::new(controller))))
     }
 }
 

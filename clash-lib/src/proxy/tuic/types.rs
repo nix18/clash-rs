@@ -91,42 +91,61 @@ impl From<UdpRelayMode> for WindUdpRelayMode {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
-pub enum CongestionControl {
-    Cubic,
-    NewReno,
-    #[default]
-    Bbr,
-    Bbr3,
-}
+pub use crate::proxy::quic_cc::QuicCongestionProfile as CongestionControl;
+
 impl From<&str> for CongestionControl {
     #[inline]
     fn from(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("cubic") {
-            Self::Cubic
-        } else if s.eq_ignore_ascii_case("new_reno")
-            || s.eq_ignore_ascii_case("newreno")
-        {
-            Self::NewReno
-        } else if s.eq_ignore_ascii_case("bbr") {
-            Self::Bbr
-        } else if s.eq_ignore_ascii_case("bbr3") {
-            Self::Bbr3
-        } else {
-            tracing::warn!(
-                "Unknown congestion controller {s}. Use default controller"
-            );
-            Self::default()
-        }
+        Self::from_str_lossy(s)
     }
 }
+
 impl From<CongestionControl> for WindCongestionControl {
     fn from(cc: CongestionControl) -> Self {
         match cc {
             CongestionControl::Cubic => Self::Cubic,
             CongestionControl::NewReno => Self::NewReno,
-            CongestionControl::Bbr => Self::Bbr,
-            CongestionControl::Bbr3 => Self::Bbr3,
+            CongestionControl::Bbr1 => Self::Bbr,
+            CongestionControl::Bbr3
+            | CongestionControl::Bbr3Adaptive
+            | CongestionControl::Bbr3LowLatency
+            | CongestionControl::Bbr3HighHop => Self::Bbr3,
+            CongestionControl::VivaceLoss => Self::VivaceLoss,
+            CongestionControl::VivaceLatency => Self::VivaceLatency,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tuic_congestion_control_maps_defaults_and_presets() {
+        assert_eq!(CongestionControl::default(), CongestionControl::Bbr3);
+        assert_eq!(CongestionControl::from("bbr"), CongestionControl::Bbr3);
+        assert_eq!(CongestionControl::from("BBR3"), CongestionControl::Bbr3);
+        assert_eq!(
+            CongestionControl::from("bbr3-adaptive"),
+            CongestionControl::Bbr3Adaptive
+        );
+        assert_eq!(
+            CongestionControl::from("bbr3-low-latency"),
+            CongestionControl::Bbr3LowLatency
+        );
+        assert_eq!(
+            CongestionControl::from("bbr3-high-hop"),
+            CongestionControl::Bbr3HighHop
+        );
+        assert_eq!(CongestionControl::from("bbr1"), CongestionControl::Bbr1);
+        assert_eq!(CongestionControl::from("bbrv1"), CongestionControl::Bbr1);
+        assert_eq!(
+            WindCongestionControl::from(CongestionControl::from("bbr")),
+            WindCongestionControl::Bbr3
+        );
+        assert_eq!(
+            WindCongestionControl::from(CongestionControl::from("bbr1")),
+            WindCongestionControl::Bbr
+        );
     }
 }

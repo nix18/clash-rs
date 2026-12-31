@@ -15,6 +15,7 @@ use crate::{
         ProxyError, ProxyInfo,
         converters::hysteria2::PortGenerator,
         datagram::{ChannelDatagram, UdpPacket},
+        quic_cc::QuicCongestionProfile,
         quic_offload::{
             Deferral,
             quinn011::{DeferredClientConfig, OffloadSocket},
@@ -77,6 +78,7 @@ pub struct HystOption {
     pub fingerprint: Option<String>,
     pub udp_mtu: Option<u32>,
     pub disable_mtu_discovery: bool,
+    pub congestion_controller: QuicCongestionProfile,
     #[allow(dead_code)]
     /// File path or inline PEM client certificate for mTLS.
     pub tls_cert: Option<String>,
@@ -150,7 +152,16 @@ impl Handler {
             tracing::debug!("disable mtu discovery");
             transport.mtu_discovery_config(None);
         }
-        transport.congestion_controller_factory(Arc::new(DynCongestion));
+        transport.congestion_controller_factory(Arc::new(DynCongestion::new(
+            opts.congestion_controller,
+        )));
+        let loss_tuning = opts.congestion_controller.transport_loss_tuning();
+        if let Some(pt) = loss_tuning.packet_threshold {
+            transport.packet_threshold(pt);
+        }
+        if let Some(tt) = loss_tuning.time_threshold {
+            transport.time_threshold(tt);
+        }
         transport.max_idle_timeout(Some(Self::MAX_IDLE_TIMEOUT.try_into().unwrap()));
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
         // quinn's defaults (1.25 MB per stream) cap one stream at ~200 Mbit/s
@@ -311,9 +322,10 @@ impl Handler {
                     any.set_controller(Box::new(Brutal::new(tx_bps)));
                 } else {
                     tracing::info!(
-                        "hysteria2 {}: keeping BBR (cc_rx={:?}, up={} B/s, down={} \
+                        "hysteria2 {}: keeping {} (cc_rx={:?}, up={} B/s, down={} \
                          B/s)",
                         self.opts.name,
+                        self.opts.congestion_controller.as_str(),
                         cc_rx,
                         up_bps,
                         down_bps
@@ -864,6 +876,7 @@ mod tests {
             up_down: (Some(12_500_000), Some(12_500_000)),
             udp_mtu: None,
             disable_mtu_discovery: false,
+            congestion_controller: QuicCongestionProfile::default(),
             tls_cert: None,
             tls_key: None,
         };
@@ -914,6 +927,34 @@ mod resolve_tests {
             .unwrap();
         let handler = Handler::try_from(config).unwrap();
         assert_eq!(handler.opts.up_down, (Some(6_250_000), Some(37_500_000)));
+        assert_eq!(
+            handler.opts.congestion_controller,
+            QuicCongestionProfile::Bbr3
+        );
+    }
+
+    #[test]
+    fn congestion_controller_preset_reaches_handler() {
+        crate::setup_default_crypto_provider();
+        for (raw, expected) in [
+            ("bbr", QuicCongestionProfile::Bbr3),
+            ("bbr3", QuicCongestionProfile::Bbr3),
+            ("bbr3-adaptive", QuicCongestionProfile::Bbr3Adaptive),
+            ("bbr3-low-latency", QuicCongestionProfile::Bbr3LowLatency),
+            ("bbr3-high-hop", QuicCongestionProfile::Bbr3HighHop),
+            ("bbr1", QuicCongestionProfile::Bbr1),
+            ("cubic", QuicCongestionProfile::Cubic),
+            ("new_reno", QuicCongestionProfile::NewReno),
+        ] {
+            let config: crate::config::internal::proxy::OutboundHysteria2 =
+                serde_yaml::from_str(&format!(
+                    "{{name: hy2, server: hy2.test, port: 443, password: p, \
+                     skip-cert-verify: false, congestion-controller: {raw}}}"
+                ))
+                .unwrap();
+            let handler = Handler::try_from(config).unwrap();
+            assert_eq!(handler.opts.congestion_controller, expected);
+        }
     }
 
     #[tokio::test]
@@ -932,6 +973,7 @@ mod resolve_tests {
             fingerprint: None,
             udp_mtu: None,
             disable_mtu_discovery: false,
+            congestion_controller: QuicCongestionProfile::default(),
             tls_cert: None,
             tls_key: None,
         })
