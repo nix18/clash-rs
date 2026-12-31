@@ -31,7 +31,7 @@ use futures::{
 
 /// The addresses of the first family that has any. IPv4 waits briefly for IPv6
 /// (RFC 8305 section 3).
-async fn first_addresses(
+pub(crate) async fn first_addresses(
     lookups: &mut (impl Stream<Item = Result<Vec<IpAddr>, DnsError>> + Unpin),
 ) -> io::Result<Vec<IpAddr>> {
     const RESOLUTION_DELAY: Duration = Duration::from_millis(50);

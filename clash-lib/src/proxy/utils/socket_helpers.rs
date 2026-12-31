@@ -30,6 +30,14 @@ enum TcpSide {
     Outbound,
 }
 
+/// Maximum time unacknowledged outbound TCP data may be retransmitted before
+/// the OS aborts a blackholed connection. Chosen as `20s + 5s * 3 = 35s` so
+/// Linux's `tcp_keepalive_timer` allows three missed keepalive probes before
+/// closing an idle link while still cutting active upload hangs from 13-30 min
+/// down to 35s.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+const OUTBOUND_TCP_USER_TIMEOUT: Duration = Duration::from_secs(35);
+
 impl TcpSide {
     fn apply_keepalive(
         &self,
@@ -43,18 +51,33 @@ impl TcpSide {
 
         let (idle, interval, retries) = match self {
             Self::Inbound => (10, 1, 3),
-            Self::Outbound => (30, 10, 6),
+            Self::Outbound => (20, 5, 4),
         };
-        let keepalive = TcpKeepalive::new()
-            .with_time(Duration::from_secs(idle))
-            .with_interval(Duration::from_secs(interval));
-        #[cfg(not(target_os = "windows"))]
-        let keepalive = keepalive.with_retries(retries);
+        let base_keepalive =
+            TcpKeepalive::new().with_time(Duration::from_secs(idle));
+        #[cfg(not(target_os = "openbsd"))]
+        let base_keepalive =
+            base_keepalive.with_interval(Duration::from_secs(interval));
+        #[cfg(target_os = "openbsd")]
+        let _ = (interval, retries);
+
         #[cfg(target_os = "windows")]
-        let _ = retries;
+        let keepalive = base_keepalive.clone().with_retries(retries);
+        #[cfg(not(any(target_os = "windows", target_os = "openbsd")))]
+        let keepalive = base_keepalive.with_retries(retries);
+        #[cfg(target_os = "openbsd")]
+        let keepalive = base_keepalive;
 
         match self {
-            Self::Inbound => socket.set_tcp_keepalive(&keepalive),
+            Self::Inbound => match socket.set_tcp_keepalive(&keepalive) {
+                Ok(()) => Ok(()),
+                // Windows < 10 1703 lacks TCP_KEEPCNT; fall back to idle +
+                // interval so inbound keepalive stays functional.
+                #[cfg(target_os = "windows")]
+                Err(_) => socket.set_tcp_keepalive(&base_keepalive),
+                #[cfg(not(target_os = "windows"))]
+                Err(err) => Err(err),
+            },
             Self::Outbound => {
                 // Keep OS defaults if tuning individual parameters fails.
                 socket.set_keepalive(true)?;
@@ -65,6 +88,44 @@ impl TcpSide {
             }
         }
     }
+}
+
+/// Best-effort bound on how long an active outbound TCP transfer may stall on
+/// unacknowledged retransmissions (blackholed link / silent Wi-Fi drop).
+fn apply_outbound_tcp_user_timeout(socket: &socket2::Socket) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(err) = socket.set_tcp_user_timeout(Some(OUTBOUND_TCP_USER_TIMEOUT)) {
+        debug!("failed to set outbound TCP_USER_TIMEOUT: {err}");
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        // XNU `<netinet/tcp.h>`: drop connection after this many seconds of
+        // unacknowledged retransmissions.
+        const TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
+        let secs = OUTBOUND_TCP_USER_TIMEOUT.as_secs() as libc::c_int;
+        let rc = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_RXT_CONNDROPTIME,
+                (&raw const secs).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            debug!(
+                "failed to set outbound TCP_RXT_CONNDROPTIME: {}",
+                io::Error::last_os_error()
+            );
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    )))]
+    let _ = socket;
 }
 
 pub fn apply_tcp_options(s: &TcpStream) -> std::io::Result<()> {
@@ -143,6 +204,7 @@ pub async fn new_tcp_stream(
 
     TcpSide::Outbound
         .apply_keepalive(&socket, TCP_KEEPALIVE_DISABLED.load(Ordering::Relaxed))?;
+    apply_outbound_tcp_user_timeout(&socket);
     socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
 
@@ -907,14 +969,54 @@ mod tests {
                 target_os = "ios"
             ))]
             {
-                let idle = match side {
-                    TcpSide::Inbound => 10,
-                    TcpSide::Outbound => 30,
+                let (idle, interval, retries) = match side {
+                    TcpSide::Inbound => (10, 1, 3),
+                    TcpSide::Outbound => (20, 5, 4),
                 };
                 assert_eq!(
                     socket.tcp_keepalive_time().unwrap(),
                     Duration::from_secs(idle)
                 );
+                assert_eq!(
+                    socket.tcp_keepalive_interval().unwrap(),
+                    Duration::from_secs(interval)
+                );
+                assert_eq!(socket.tcp_keepalive_retries().unwrap(), retries);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let expected_retries = match side {
+                    TcpSide::Inbound => 3,
+                    TcpSide::Outbound => 4,
+                };
+                if let Ok(retries) = socket.tcp_keepalive_retries() {
+                    assert_eq!(retries, expected_retries);
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if matches!(side, TcpSide::Outbound) {
+                assert_eq!(
+                    socket.tcp_user_timeout().unwrap(),
+                    Some(OUTBOUND_TCP_USER_TIMEOUT)
+                );
+            }
+            #[cfg(target_vendor = "apple")]
+            if matches!(side, TcpSide::Outbound) {
+                use std::os::fd::AsRawFd;
+                const TCP_RXT_CONNDROPTIME: libc::c_int = 0x80;
+                let mut secs: libc::c_int = 0;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc = unsafe {
+                    libc::getsockopt(
+                        socket.as_raw_fd(),
+                        libc::IPPROTO_TCP,
+                        TCP_RXT_CONNDROPTIME,
+                        (&raw mut secs).cast(),
+                        &raw mut len,
+                    )
+                };
+                assert_eq!(rc, 0);
+                assert_eq!(secs, OUTBOUND_TCP_USER_TIMEOUT.as_secs() as libc::c_int);
             }
             side.apply_keepalive(&socket, true).unwrap();
             assert!(!socket.keepalive().unwrap());

@@ -1,9 +1,13 @@
 use crate::common::socket_mark::SocketMark;
 use async_trait::async_trait;
-use futures::{FutureExt, future::BoxFuture};
+use futures::{
+    FutureExt, StreamExt,
+    future::BoxFuture,
+    stream::{self, FuturesUnordered},
+};
 use std::{
     fmt::Debug,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -18,11 +22,11 @@ use crate::{
         dns::{ThreadSafeDNSResolver, proxy_server_resolver},
         net::OutboundInterface,
     },
-    common::errors::ProxyError,
     config::internal::proxy::PROXY_GLOBAL,
     proxy::{
         AnyOutboundHandler, Connected, ConnectedDatagram, ConnectedStream,
-        datagram::PacketDatagram, direct::datagram::DirectUdpIo,
+        datagram::PacketDatagram,
+        direct::{datagram::DirectUdpIo, first_addresses},
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -63,26 +67,44 @@ impl RemoteConnector for DirectConnector {
         iface: Option<&OutboundInterface>,
         so_mark: Option<SocketMark>,
     ) -> std::io::Result<ConnectedStream> {
-        let addrs: Vec<SocketAddr> =
-            if let Some(ip) = crate::app::dns::parse_ip_literal(address) {
-                vec![SocketAddr::new(ip, port)]
-            } else {
-                let resolver = proxy_server_resolver(&resolver);
-                let ips = resolver.resolve_all(address, false).await?;
-                if ips.is_empty() {
-                    let ip = resolver
-                        .resolve(address, false)
-                        .await?
-                        .ok_or(ProxyError::TargetResolution)?;
-                    vec![SocketAddr::new(ip, port)]
-                } else {
-                    ips.into_iter()
-                        .map(|ip| SocketAddr::new(ip, port))
-                        .collect()
+        let mut lookups = FuturesUnordered::new();
+        let ips = if let Some(ip) = crate::app::dns::parse_ip_literal(address) {
+            vec![ip]
+        } else {
+            let resolver = proxy_server_resolver(&resolver);
+            if resolver.ipv6() {
+                let host = address.to_owned();
+                let v6_resolver = resolver.clone();
+                lookups.push(
+                    async move {
+                        v6_resolver
+                            .resolve_v6(&host, false)
+                            .await
+                            .map(|ips| ips.into_iter().map(IpAddr::from).collect())
+                    }
+                    .boxed(),
+                );
+            }
+            let host = address.to_owned();
+            lookups.push(
+                async move {
+                    resolver
+                        .resolve_v4(&host, false)
+                        .await
+                        .map(|ips| ips.into_iter().map(IpAddr::from).collect())
                 }
-            };
+                .boxed(),
+            );
+            first_addresses(&mut lookups).await?
+        };
 
-        new_tcp_stream_happy_eyeballs(futures::stream::iter(addrs), iface, so_mark)
+        // Stream late family answers into Happy Eyeballs rather than blocking
+        // cold proxy dials behind a slow or lossy AAAA lookup (RFC 8305 §3).
+        let addrs = stream::iter(ips)
+            .chain(lookups.flat_map(|ips| stream::iter(ips.unwrap_or_default())))
+            .map(|ip| SocketAddr::new(ip, port));
+
+        new_tcp_stream_happy_eyeballs(addrs, iface, so_mark)
             .await
             .map(|x| Connected::direct(Box::new(x) as _))
     }
@@ -426,10 +448,7 @@ mod tests {
                 let mut resolver = MockClashResolver::new();
                 let allowed =
                     move || answers.then_some(()).ok_or(DnsError::NoNameserver);
-                resolver
-                    .expect_resolve_all()
-                    .returning(move |_, _| allowed().map(|()| vec![addr.ip()]));
-                // DIRECT asks for each family by itself.
+                // Both DIRECT and DirectConnector resolve per family.
                 resolver.expect_ipv6().return_const(false);
                 resolver.expect_resolve_v4().returning(move |_, _| {
                     allowed().map(|()| vec![std::net::Ipv4Addr::LOCALHOST])
@@ -451,5 +470,132 @@ mod tests {
                 .await?;
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_connector_does_not_block_on_slow_aaaa() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        struct SlowAaaaResolver {
+            v4: std::net::Ipv4Addr,
+        }
+
+        #[async_trait]
+        impl crate::app::dns::ClashResolver for SlowAaaaResolver {
+            async fn resolve(
+                &self,
+                _: &str,
+                _: bool,
+            ) -> Result<Option<IpAddr>, DnsError> {
+                Ok(Some(self.v4.into()))
+            }
+
+            async fn resolve_v4(
+                &self,
+                _: &str,
+                _: bool,
+            ) -> Result<Vec<std::net::Ipv4Addr>, DnsError> {
+                Ok(vec![self.v4])
+            }
+
+            async fn resolve_v6(
+                &self,
+                _: &str,
+                _: bool,
+            ) -> Result<Vec<std::net::Ipv6Addr>, DnsError> {
+                // Simulate a blackholed AAAA lookup.
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Err(DnsError::NoNameserver)
+            }
+
+            async fn cached_for(&self, _: IpAddr) -> Option<String> {
+                None
+            }
+
+            async fn exchange(
+                &self,
+                _: &hickory_proto::op::Message,
+            ) -> Result<hickory_proto::op::Message, DnsError> {
+                Err(DnsError::NoNameserver)
+            }
+
+            async fn reverse_lookup(&self, _: IpAddr) -> Option<String> {
+                None
+            }
+
+            async fn is_fake_ip(&self, _: IpAddr) -> bool {
+                false
+            }
+
+            fn fake_ip_enabled(&self) -> bool {
+                false
+            }
+
+            fn ipv6(&self) -> bool {
+                true
+            }
+
+            fn set_ipv6(&self, _: bool) {}
+
+            fn kind(&self) -> crate::app::dns::ResolverKind {
+                crate::app::dns::ResolverKind::System
+            }
+        }
+
+        let resolver: ThreadSafeDNSResolver = Arc::new(SlowAaaaResolver {
+            v4: std::net::Ipv4Addr::LOCALHOST,
+        });
+        let started = tokio::time::Instant::now();
+        let connected = tokio::time::timeout(
+            Duration::from_secs(2),
+            DirectConnector.connect_stream(
+                resolver,
+                "node.test",
+                addr.port(),
+                None,
+                None,
+            ),
+        )
+        .await??;
+        drop(connected);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "IPv4 dial should proceed after the 50ms RFC 8305 grace window"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_connector_errors_when_lookups_fail_or_empty() {
+        for empty in [false, true] {
+            let mut resolver = MockClashResolver::new();
+            resolver.expect_proxy_server_resolver().returning(|| None);
+            resolver.expect_ipv6().return_const(true);
+            resolver
+                .expect_resolve_v6()
+                .times(1)
+                .returning(move |_, _| {
+                    if empty {
+                        Ok(vec![])
+                    } else {
+                        Err(DnsError::NoNameserver)
+                    }
+                });
+            resolver
+                .expect_resolve_v4()
+                .times(1)
+                .returning(move |_, _| {
+                    if empty {
+                        Ok(vec![])
+                    } else {
+                        Err(DnsError::NoNameserver)
+                    }
+                });
+            let result = DirectConnector
+                .connect_stream(Arc::new(resolver), "node.test", 443, None, None)
+                .await;
+            assert!(result.is_err());
+        }
     }
 }
