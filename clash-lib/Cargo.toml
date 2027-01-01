@@ -27,7 +27,8 @@ tproxy = [
 tun = ["dep:oxi-tun"]
 redir = []
 zero_copy = []
-bench = ["dep:criterion"]
+# Exposes the internals that `benches/` measure.
+bench = []
 telemetry = ["tokio/tracing", "dep:console-subscriber", "dep:tracing-opentelemetry", "dep:tracing-chrome", "dep:opentelemetry", "dep:opentelemetry-otlp", "dep:opentelemetry_sdk", "dep:opentelemetry-semantic-conventions"]
 dashboard = ["dep:rust-embed"]
 mcp = ["dep:rmcp", "dep:schemars"]
@@ -131,7 +132,7 @@ rust-embed = { version = "8", features = ["interpolate-folder-path"], optional =
 oxi-tun = { path = "../oxi-tun", optional = true }
 
 # WireGuard
-smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp"], optional = true }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-udp", "socket-tcp", "socket-tcp-cubic"], optional = true }
 boringtun = { version = "0.1.0", git = "https://github.com/oxi-proxy/boring-noise.git", rev = "9ddf1b5", package = "boring-noise", optional = true, default-features = false, features = ["aws-lc-rs"] }
 
 serde = { version = "1", features = ["derive"] }
@@ -190,7 +191,6 @@ blake2 = "0.11.0"
 digest = "0.11.3"
 
 console-subscriber = { version = "0.5", optional = true }
-criterion = { version = "0.8", features = ["html_reports", "async_tokio"], optional = true }
 memory-stats = "1.0.0"
 
 # ssh
@@ -255,6 +255,7 @@ moka = { version = "0.12", features = ["future"] }
 wind-tuic = { version = "=0.2.2", default-features = false, features = ["server", "client", "quinn"] }
 wind-base = { version = "=0.2.2" }
 eyre = "0.6"
+divan = { version = "6.2.0", package = "codspeed-divan-compat" }
 
 [build-dependencies]
 prost-build = "0.14"
@@ -296,3 +297,8 @@ windows = { version = "0.101", features = [
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "clash_lib"
+harness = false
+required-features = ["bench"]
